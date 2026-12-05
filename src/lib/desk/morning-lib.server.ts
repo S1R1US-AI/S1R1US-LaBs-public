@@ -1,11 +1,25 @@
 import { access, copyFile, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { MORNING_KEEP, MORNING_TITLE } from "./morning-lib";
+import { dataPath } from "./data-path";
 
 const ROOT = process.cwd();
-const INDEX = path.join(ROOT, "data", "morning-lib.json");
-const PUBLIC_LIB = path.join(ROOT, "public", "morning-lib");
-const LIVE_PDF = path.join(ROOT, "public", "S1R1US-Morning-Report.pdf");
+const INDEX = dataPath(path.join(ROOT, "data", "morning-lib.json"));
+/** Private archive. Never write these files under public/. */
+function libDir() {
+  return dataPath(path.join(ROOT, "data", "morning-lib"));
+}
+const LIVE_PDF_NAME = "S1R1US-Morning-Report.pdf";
+function livePdf() {
+  return path.join(libDir(), LIVE_PDF_NAME);
+}
+function liveThumb(n: number) {
+  return path.join(libDir(), `morning-report-${n}.jpg`);
+}
+function isLiveDropName(name: string) {
+  if (name.toLowerCase() === LIVE_PDF_NAME.toLowerCase()) return true;
+  return /^morning-report-\d+\.(jpg|jpeg)$/i.test(name);
+}
 
 export type MorningReport = {
   id: string;
@@ -58,7 +72,7 @@ async function readLib(): Promise<MorningLib> {
 
 async function writeLib(lib: MorningLib) {
   await mkdir(path.dirname(INDEX), { recursive: true });
-  await mkdir(PUBLIC_LIB, { recursive: true });
+  await mkdir(libDir(), { recursive: true });
   const next: MorningLib = {
     paused: lib.paused,
     pausedAt: lib.pausedAt,
@@ -76,15 +90,15 @@ async function thumbsFor(id: string, files: string[]) {
 }
 
 async function archiveLive(id: string, at?: string): Promise<MorningReport | null> {
-  await mkdir(PUBLIC_LIB, { recursive: true });
-  if (!(await exists(LIVE_PDF))) return null;
-  const destPdf = path.join(PUBLIC_LIB, `${id}.pdf`);
-  if (!(await exists(destPdf))) await copyFile(LIVE_PDF, destPdf);
+  await mkdir(libDir(), { recursive: true });
+  if (!(await exists(livePdf()))) return null;
+  const destPdf = path.join(libDir(), `${id}.pdf`);
+  if (!(await exists(destPdf))) await copyFile(livePdf(), destPdf);
   const thumbs: string[] = [];
   for (let n = 1; n <= 8; n++) {
-    const src = path.join(ROOT, "public", `morning-report-${n}.jpg`);
+    const src = liveThumb(n);
     if (!(await exists(src))) break;
-    const dest = path.join(PUBLIC_LIB, `${id}-${n}.jpg`);
+    const dest = path.join(libDir(), `${id}-${n}.jpg`);
     if (!(await exists(dest))) await copyFile(src, dest);
     thumbs.push(`/morning-lib/${id}-${n}.jpg`);
   }
@@ -103,7 +117,7 @@ async function hydrate(): Promise<MorningLib> {
   const byId = new Map(lib.reports.map((r) => [r.id, r]));
   let files: string[] = [];
   try {
-    files = await readdir(PUBLIC_LIB);
+    files = await readdir(libDir());
   } catch {
     files = [];
   }
@@ -130,7 +144,7 @@ async function hydrate(): Promise<MorningLib> {
   }
 
   for (const r of [...byId.values()]) {
-    const pdfPath = path.join(PUBLIC_LIB, `${r.id}.pdf`);
+    const pdfPath = path.join(libDir(), `${r.id}.pdf`);
     if (await exists(pdfPath)) continue;
     const rec = await archiveLive(r.id, r.at);
     if (rec) byId.set(r.id, { ...r, ...rec, at: r.at, title: r.title });
@@ -147,7 +161,19 @@ export async function getMorningLib() {
 export async function readMorningPdf(id: string): Promise<Buffer | null> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(id)) return null;
   await hydrate();
-  const p = path.join(PUBLIC_LIB, `${id}.pdf`);
+  const p = path.join(libDir(), `${id}.pdf`);
+  try {
+    return await readFile(p);
+  } catch {
+    return null;
+  }
+}
+
+export async function readMorningThumb(id: string, n: number): Promise<Buffer | null> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(id)) return null;
+  if (!Number.isInteger(n) || n < 1 || n > 8) return null;
+  await hydrate();
+  const p = path.join(libDir(), `${id}-${n}.jpg`);
   try {
     return await readFile(p);
   } catch {
@@ -168,12 +194,13 @@ export async function pruneMorningLib() {
     lib.reports.flatMap((r) => [r.id, ...r.thumbs.map((t) => path.basename(t)), path.basename(r.pdf)]),
   );
   try {
-    const files = await readdir(PUBLIC_LIB);
+    const files = await readdir(libDir());
     for (const f of files) {
       if (f === "." || f === "..") continue;
+      if (isLiveDropName(f)) continue;
       const id = f.replace(/-(\d+)\.jpg$/, "").replace(/\.pdf$/, "");
       const wanted = keep.has(f) || lib.reports.some((r) => r.id === id);
-      if (!wanted) await unlink(path.join(PUBLIC_LIB, f)).catch(() => undefined);
+      if (!wanted) await unlink(path.join(libDir(), f)).catch(() => undefined);
     }
   } catch {
     /* none */
