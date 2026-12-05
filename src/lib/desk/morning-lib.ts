@@ -9,3 +9,7 @@ export function morningPdfName(id: string) {
 export function morningInlineHref(id: string) {
   return `/morning-pdf/${id}`;
 }
+
+export function morningThumbHref(id: string, n: number) {
+  return `/morning-thumb/${id}/${n}`;
+}

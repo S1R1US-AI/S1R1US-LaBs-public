@@ -496,7 +496,7 @@ test("Every access.ts tap-limit key is the verified session user id, never a req
   }
   // Where those ids come from: the verified session, not the request.
   const xs = readFileSync(new URL("./x-session.ts", import.meta.url), "utf8");
-  assert.match(xs, /const user = await getSessionUser\(bearer\);/);
+  assert.match(xs, /const user = await loadUser\(bearer\);/);
   assert.match(xs, /xUserId: user\?\.id \?\? null,/);
   const mw = readFileSync(new URL("../auth/middleware.ts", import.meta.url), "utf8");
   assert.match(mw, /const userId = await requireUserId\(context\.bearerToken\);\s*return next\(\{ context: \{ userId \} \}\);/);

@@ -128,8 +128,8 @@ test("the build lists its current admin-family names for the front door", () => 
 
 test("every build target runs the gate on its own fresh output", () => {
   const pkg = JSON.parse(read("package.json"));
-  assert.match(pkg.scripts["build:do"], /^node scripts\/gate-admin-assets\.mjs --begin node && NITRO_PRESET=node-server [\s\S]*gate-admin-assets\.mjs node$/);
-  assert.match(pkg.scripts.build, /^node scripts\/gate-admin-assets\.mjs --begin vercel && [\s\S]*gate-admin-assets\.mjs vercel$/);
+  assert.match(pkg.scripts["build:do"], /^node scripts\/gate-admin-assets\.mjs --begin node && NITRO_PRESET=node-server [\s\S]*gate-admin-assets\.mjs node && node --experimental-strip-types scripts\/gate-morning-public-assets\.mjs$/);
+  assert.match(pkg.scripts.build, /^node scripts\/gate-admin-assets\.mjs --begin vercel && [\s\S]*gate-admin-assets\.mjs vercel && node --experimental-strip-types scripts\/gate-morning-public-assets\.mjs$/);
 });
 
 test("the gate refuses missing, older or wrong-preset output", () => {

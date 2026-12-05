@@ -313,13 +313,12 @@ function serverFns(): Fn[] {
   return out;
 }
 
-const AUTH_RE = /verifyAccessToken|verifyAppAdminToken|authMiddleware|sessionIsAdminX|assertAdminX|systemTokenOnly|verifyDeskToken|minerScope|getSessionUser|xUserId|verifyYubiTicket|requireAdminData/;
+const AUTH_RE = /verifyAccessToken|verifyAppAdminToken|authMiddleware|sessionIsAdminX|assertAdminX|systemTokenOnly|verifyDeskToken|minerScope|getSessionUser|xUserId|verifyYubiTicket|requireAdminData|loadDeskErrorsForAdmin/;
 
 /** Reviewed: callable without auth on purpose. Reads only, or a read-only peek of a caller-held token. */
 const PUBLIC_OK: Record<string, string> = {
   fetchDesk: "public tape read; forced rebuild needs the system token",
   fetchTapeMeta: "public tape meta read",
-  fetchDeskErrors: "public error list read",
   fetchAgentFlags: "public flags read",
   fetchPracticePulse: "public pulse read",
   fetchAuto24h: "public read",

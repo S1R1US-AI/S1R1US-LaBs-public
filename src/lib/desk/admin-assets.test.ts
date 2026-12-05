@@ -140,7 +140,8 @@ describe("admin page-code grant", () => {
     assert.match(body, /grantAdminAssetCookie\(data\.token/);
     const mw = readFileSync(new URL("./x-session.ts", import.meta.url), "utf8");
     assert.match(mw, /sendContext: \{ bearerToken: getBearerToken\(\)/);
-    assert.match(mw, /runWithBearer\(bearer/);
+    assert.match(mw, /withBearer = deps\?\.runWithBearer \?\? \(await import\("\.\/access\.server"\)\)\.runWithBearer/);
+    assert.match(mw, /withBearer\(bearer,/);
   });
 });
 

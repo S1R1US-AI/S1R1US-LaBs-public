@@ -2,38 +2,42 @@ import { useEffect, useState } from "react";
 import { Panel } from "@/components/shell";
 import { fetchDeskErrors } from "@/lib/desk/desk-rpc";
 import type { DeskError } from "@/lib/desk/error-log";
+import { useOperator } from "@/lib/desk/operator";
 import { cn } from "@/lib/utils";
 
 export function DeskErrorLog() {
+  const token = useOperator((s) => s.token);
   const [rows, setRows] = useState<DeskError[]>([]);
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
+    if (!token) return;
     let gone = false;
-    void fetchDeskErrors().then((list) => {
-      if (!gone && Array.isArray(list)) setRows(list.slice(0, 100));
-    });
-    const id = window.setInterval(() => {
-      void fetchDeskErrors().then((list) => {
-        if (!gone && Array.isArray(list)) setRows(list.slice(0, 100));
+    const load = () =>
+      fetchDeskErrors({ data: { token } }).then((res) => {
+        if (!gone && res.ok) setRows(res.errors.slice(0, 100));
       });
+    void load();
+    const id = window.setInterval(() => {
+      void load();
     }, 60_000);
     return () => {
       gone = true;
       window.clearInterval(id);
     };
-  }, []);
+  }, [token]);
 
-  const top = rows.slice(0, 5);
-  const rest = rows.slice(5);
-  const openCount = rows.filter((r) => r.attention || !r.resolved).length;
+  const shown = token ? rows : [];
+  const top = shown.slice(0, 5);
+  const rest = shown.slice(5);
+  const openCount = shown.filter((r) => r.attention || !r.resolved).length;
 
   return (
     <Panel className="mt-4" kicker="Run log" title="Last 100 cycle errors">
       <p className="mb-3 font-mono text-[11px] text-muted">
-        {openCount} open · {rows.length} stored · top 5 always on
+        {openCount} open · {shown.length} stored · top 5 always on
       </p>
-      {rows.length === 0 ? (
+      {shown.length === 0 ? (
         <p className="text-sm text-muted">No cycle errors stored yet. Autonomous pull writes them here.</p>
       ) : (
         <>

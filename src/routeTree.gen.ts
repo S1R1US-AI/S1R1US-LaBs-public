@@ -97,6 +97,7 @@ import { Route as ApiAgentPredRouteImport } from './routes/api/agent.pred'
 import { Route as ApiAgentRoadmapRouteImport } from './routes/api/agent.roadmap'
 import { Route as ApiAgentWaitlistRouteImport } from './routes/api/agent.waitlist'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as MorningThumbIdNRouteImport } from './routes/morning-thumb.$id.$n'
 import { Route as ApiAgentBoardPicIdRouteImport } from './routes/api/agent.board.pic.$id'
 
 const IndexRoute = IndexRouteImport.update({
@@ -546,6 +547,11 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const MorningThumbIdNRoute = MorningThumbIdNRouteImport.update({
+  id: '/morning-thumb/$id/$n',
+  path: '/morning-thumb/$id/$n',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiAgentBoardPicIdRoute = ApiAgentBoardPicIdRouteImport.update({
   id: '/pic/$id',
   path: '/pic/$id',
@@ -641,6 +647,7 @@ export interface FileRoutesByFullPath {
   '/api/agent/roadmap': typeof ApiAgentRoadmapRoute
   '/api/agent/waitlist': typeof ApiAgentWaitlistRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/morning-thumb/$id/$n': typeof MorningThumbIdNRoute
   '/api/agent/board/pic/$id': typeof ApiAgentBoardPicIdRoute
 }
 export interface FileRoutesByTo {
@@ -732,6 +739,7 @@ export interface FileRoutesByTo {
   '/api/agent/roadmap': typeof ApiAgentRoadmapRoute
   '/api/agent/waitlist': typeof ApiAgentWaitlistRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/morning-thumb/$id/$n': typeof MorningThumbIdNRoute
   '/api/agent/board/pic/$id': typeof ApiAgentBoardPicIdRoute
 }
 export interface FileRoutesById {
@@ -824,6 +832,7 @@ export interface FileRoutesById {
   '/api/agent/roadmap': typeof ApiAgentRoadmapRoute
   '/api/agent/waitlist': typeof ApiAgentWaitlistRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/morning-thumb/$id/$n': typeof MorningThumbIdNRoute
   '/api/agent/board/pic/$id': typeof ApiAgentBoardPicIdRoute
 }
 export interface FileRouteTypes {
@@ -917,6 +926,7 @@ export interface FileRouteTypes {
     | '/api/agent/roadmap'
     | '/api/agent/waitlist'
     | '/api/auth/$'
+    | '/morning-thumb/$id/$n'
     | '/api/agent/board/pic/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -1008,6 +1018,7 @@ export interface FileRouteTypes {
     | '/api/agent/roadmap'
     | '/api/agent/waitlist'
     | '/api/auth/$'
+    | '/morning-thumb/$id/$n'
     | '/api/agent/board/pic/$id'
   id:
     | '__root__'
@@ -1099,6 +1110,7 @@ export interface FileRouteTypes {
     | '/api/agent/roadmap'
     | '/api/agent/waitlist'
     | '/api/auth/$'
+    | '/morning-thumb/$id/$n'
     | '/api/agent/board/pic/$id'
   fileRoutesById: FileRoutesById
 }
@@ -1175,6 +1187,7 @@ export interface RootRouteChildren {
   MorningPdfIdRoute: typeof MorningPdfIdRoute
   DotwellKnownMcpServerCardDotjsonRoute: typeof DotwellKnownMcpServerCardDotjsonRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  MorningThumbIdNRoute: typeof MorningThumbIdNRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -1795,6 +1808,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/morning-thumb/$id/$n': {
+      id: '/morning-thumb/$id/$n'
+      path: '/morning-thumb/$id/$n'
+      fullPath: '/morning-thumb/$id/$n'
+      preLoaderRoute: typeof MorningThumbIdNRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/agent/board/pic/$id': {
       id: '/api/agent/board/pic/$id'
       path: '/pic/$id'
@@ -1940,6 +1960,7 @@ const rootRouteChildren: RootRouteChildren = {
   MorningPdfIdRoute: MorningPdfIdRoute,
   DotwellKnownMcpServerCardDotjsonRoute: DotwellKnownMcpServerCardDotjsonRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  MorningThumbIdNRoute: MorningThumbIdNRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
