@@ -10,6 +10,7 @@ import { nitro } from "nitro/vite";
 import { grokPwaPlugin } from "./scripts/grok-pwa-plugin.mjs";
 // @ts-expect-error JS plugin alongside the TS vite config
 import { appEnvPlugin } from "./scripts/app-env-plugin.mjs";
+import { blockedPublicMorningPath, deniedPublicMorningResponse } from "./src/lib/desk/morning-lib-public.ts";
 
 /** The files `src/lib/db.ts` globs — same directory, same non-recursive scope. */
 function hasGlobbedMigrations(root: string): boolean {
@@ -18,6 +19,46 @@ function hasGlobbedMigrations(root: string): boolean {
   } catch {
     return false;
   }
+}
+
+
+/**
+ * Vite dev serves public/ with its own static middleware and never loads
+ * Nitro server/middleware. Register immediately (not in a returned post-hook)
+ * so the deny runs before that static layer.
+ */
+function morningLibDenyDevPlugin(): Plugin {
+  return {
+    name: "s1r1us-morning-lib-deny",
+    apply: "serve",
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const raw = req.url ?? "";
+        let pathOnly = raw.split("?", 1)[0] ?? "";
+        if (pathOnly.startsWith("http://") || pathOnly.startsWith("https://")) {
+          try {
+            pathOnly = new URL(pathOnly).pathname;
+          } catch {
+            /* keep pathOnly */
+          }
+        }
+        if (!blockedPublicMorningPath(pathOnly)) {
+          next();
+          return;
+        }
+        const denied = deniedPublicMorningResponse();
+        res.statusCode = denied.status;
+        denied.headers.forEach((value, name) => {
+          res.setHeader(name, value);
+        });
+        denied.text().then((body) => {
+          res.end(body);
+        }, () => {
+          res.end("not found");
+        });
+      });
+    },
+  };
 }
 
 /** Dev server: the same safe security headers as production (sec-headers.ts). */
@@ -205,6 +246,7 @@ export default defineConfig(({ command, isPreview }) => ({
   plugins: [
     pgliteBootstrapPlugin(),
     securityHeadersDevPlugin(),
+    morningLibDenyDevPlugin(),
     // Before tanstackStart so /auth/popup never falls through to the SPA.
     authPopupPlugin(),
     // Dev-only /__app-env, read by scripts/check-auth-invariant.mjs.
@@ -221,6 +263,37 @@ export default defineConfig(({ command, isPreview }) => ({
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
+            // Leftovers in public/ must not be copied into the static manifest.
+            // Runtime deny still wins if a file is planted in .output/public.
+            publicAssets: [
+              {
+                dir: "public",
+                ignore: [
+                  "**/morning-lib",
+                  "**/morning-lib/**",
+                  "**/S1R1US-Morning-Report.pdf",
+                  "**/S1R1US-Morning-Report.pdf.gz",
+                  "**/S1R1US-Morning-Report.pdf.br",
+                  "**/S1R1US-Morning-Report.pdf.map",
+                  "**/S1R1US-Morning-Report.pdf.bak",
+                  "**/s1r1us-morning-report.pdf",
+                  "**/s1r1us-morning-report.pdf.gz",
+                  "**/s1r1us-morning-report.pdf.br",
+                  "**/s1r1us-morning-report.pdf.map",
+                  "**/s1r1us-morning-report.pdf.bak",
+                  "**/morning-report-*.jpg",
+                  "**/morning-report-*.jpg.gz",
+                  "**/morning-report-*.jpg.br",
+                  "**/morning-report-*.jpg.map",
+                  "**/morning-report-*.jpg.bak",
+                  "**/morning-report-*.jpeg",
+                  "**/morning-report-*.jpeg.gz",
+                  "**/morning-report-*.jpeg.br",
+                  "**/morning-report-*.jpeg.map",
+                  "**/morning-report-*.jpeg.bak",
+                ],
+              },
+            ],
             routeRules: {
               "/heliosbot": { redirect: { to: "/", statusCode: 301 } },
               "/heliosbot/**": { redirect: { to: "/", statusCode: 301 } },
