@@ -5,7 +5,8 @@ import { fetchDeskErrors, fetchMorningLib, fetchAgentFlags, fetchSecurityBrief, 
 import { useGm } from "@/lib/desk/gm-store";
 import { GM_NAME } from "@/lib/desk/gm";
 import type { DeskError } from "@/lib/desk/error-log";
-import { MORNING_KEEP, MORNING_TITLE, MORNING_VISIBLE, morningInlineHref, morningPdfName } from "@/lib/desk/morning-lib";
+import { MORNING_KEEP, MORNING_TITLE, MORNING_VISIBLE, morningInlineHref, morningPdfName, morningThumbHref } from "@/lib/desk/morning-lib";
+import { morningPdfBlob, morningThumbBlob } from "@/lib/desk/morning-pdf-auth";
 import { useOperator } from "@/lib/desk/operator";
 import { useDeskTape } from "@/lib/desk/tape-client";
 import { morningAgent, morningBadBots, morningFeeds, morningHtmlLinks, morningPred, morningProblems } from "@/lib/desk/morning-ops";
@@ -28,6 +29,41 @@ type Report = {
   thumbs: string[];
 };
 
+
+async function loadMorningPdfBlob(id: string, token: string): Promise<string | null> {
+  const res = await fetch(morningInlineHref(id), {
+    headers: { Authorization: `Bearer ${token}` },
+    credentials: "same-origin",
+  });
+  if (!res.ok) return null;
+  const blob = morningPdfBlob(await res.arrayBuffer(), res.headers.get("content-type"));
+  if (!blob) return null;
+  return URL.createObjectURL(blob);
+}
+
+async function loadMorningThumbBlob(id: string, n: number, token: string): Promise<string | null> {
+  const res = await fetch(morningThumbHref(id, n), {
+    headers: { Authorization: `Bearer ${token}` },
+    credentials: "same-origin",
+  });
+  if (!res.ok) return null;
+  const blob = morningThumbBlob(await res.arrayBuffer(), res.headers.get("content-type"));
+  if (!blob) return null;
+  return URL.createObjectURL(blob);
+}
+
+function openMorningPdfUrl(url: string, filename?: string) {
+  if (filename) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.rel = "noreferrer";
+    a.click();
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 export function MorningReportPdf({ token: tokenProp, canPauseLibrary = true }: { token?: string | null; canPauseLibrary?: boolean } = {}) {
   const opToken = useOperator((s) => s.token);
   const token = tokenProp ?? opToken;
@@ -38,6 +74,8 @@ export function MorningReportPdf({ token: tokenProp, canPauseLibrary = true }: {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState<string | "live">("live");
   const [busy, setBusy] = useState(false);
+  const [pdf, setPdf] = useState<{ id: string; url: string } | null>(null);
+  const [thumb, setThumb] = useState<{ id: string; page: number; url: string } | null>(null);
 
   async function load() {
     if (!token) return;
@@ -70,11 +108,57 @@ export function MorningReportPdf({ token: tokenProp, canPauseLibrary = true }: {
       : reports.find((r) => r.id === active) ?? reports[0] ?? null;
   const thumbs = selected?.thumbs?.length ? selected.thumbs : [];
   const pageCount = selected ? Math.max(selected.pages, thumbs.length, 1) : 0;
-  const src = selected ? thumbs[page - 1] ?? thumbs[0] : null;
   const recent = reports.slice(0, MORNING_VISIBLE);
   const rest = reports.slice(MORNING_VISIBLE, MORNING_KEEP);
-  const inline = selected ? morningInlineHref(selected.id) : null;
   const canDownload = Boolean(selected && recent.some((r) => r.id === selected.id));
+
+  const selectedId = selected?.id;
+  const pdfUrl = pdf && selectedId && pdf.id === selectedId ? pdf.url : null;
+  const thumbUrl = thumb && selectedId && thumb.id === selectedId && thumb.page === page ? thumb.url : null;
+
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | undefined;
+    if (!token || !selectedId) return;
+    void loadMorningPdfBlob(selectedId, token).then((url) => {
+      if (cancelled) {
+        if (url) URL.revokeObjectURL(url);
+        return;
+      }
+      if (!url) return;
+      objectUrl = url;
+      setPdf({ id: selectedId, url });
+    });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [token, selectedId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | undefined;
+    if (!token || !selectedId) return;
+    void loadMorningThumbBlob(selectedId, page, token).then((url) => {
+      if (cancelled) {
+        if (url) URL.revokeObjectURL(url);
+        return;
+      }
+      if (!url) return;
+      objectUrl = url;
+      setThumb({ id: selectedId, page, url });
+    });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [token, selectedId, page]);
+
+  function openSelectedPdf(download: boolean) {
+    if (!pdfUrl || !selectedId) return;
+    openMorningPdfUrl(pdfUrl, download ? morningPdfName(selectedId) : undefined);
+  }
 
   return (
     <>
@@ -98,26 +182,25 @@ export function MorningReportPdf({ token: tokenProp, canPauseLibrary = true }: {
           {paused ? "Resume" : "Pause"}
         </button>
         ) : null}
-        {inline ? (
-          <a
-            href={`${inline}#toolbar=1`}
-            target="_blank"
-            rel="noreferrer"
+        {pdfUrl ? (
+          <button
+            type="button"
+            onClick={() => openSelectedPdf(false)}
             className="inline-flex h-11 min-h-11 items-center gap-2 rounded-md border border-rule bg-surface px-4 text-sm font-medium"
           >
             <ExternalLink className="size-4" />
             Open PDF in browser
-          </a>
+          </button>
         ) : null}
-        {canDownload ? (
-          <a
-            href={`${inline}?dl=1`}
-            download={selected ? morningPdfName(selected.id) : undefined}
+        {canDownload && pdfUrl ? (
+          <button
+            type="button"
+            onClick={() => openSelectedPdf(true)}
             className="inline-flex h-11 min-h-11 items-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-accent-fg"
           >
             <Download className="size-4" />
             Download PDF
-          </a>
+          </button>
         ) : null}
         {Array.from({ length: pageCount }, (_, i) => i + 1).map((n) => (
           <button
@@ -133,17 +216,17 @@ export function MorningReportPdf({ token: tokenProp, canPauseLibrary = true }: {
           </button>
         ))}
       </div>
-      {src ? (
+      {thumbUrl ? (
         <SeoImage
-          src={src}
+          src={thumbUrl}
           desc={`${MORNING_TITLE} page ${page}`}
           className="mt-4 w-full rounded-md border border-rule bg-black"
         />
       ) : null}
-      {inline ? (
+      {pdfUrl ? (
         <iframe
           title={`${MORNING_TITLE} ${selected?.id ?? ""}`}
-          src={`${inline}#toolbar=1&navpanes=0&page=${page}`}
+          src={pdfUrl ? `${pdfUrl}#toolbar=1&navpanes=0&page=${page}` : undefined}
           className="mt-3 h-[70vh] w-full rounded-md border border-rule bg-black"
         />
       ) : null}
@@ -161,6 +244,7 @@ export function MorningReportPdf({ token: tokenProp, canPauseLibrary = true }: {
               report={r}
               on={active === r.id || (active === "live" && i === 0)}
               download
+              token={token}
               onOpen={() => {
                 setActive(r.id);
                 setPage(1);
@@ -187,6 +271,7 @@ export function MorningReportPdf({ token: tokenProp, canPauseLibrary = true }: {
                 report={r}
                 on={active === r.id}
                 download={false}
+                token={token}
                 onOpen={() => {
                   setActive(r.id);
                   setPage(1);
@@ -223,13 +308,21 @@ function LibraryRow({
   on,
   download,
   onOpen,
+  token,
 }: {
   report: Report;
   on: boolean;
   download: boolean;
   onOpen: () => void;
+  token: string | null | undefined;
 }) {
-  const inline = morningInlineHref(report.id);
+  async function openPdf(asDownload: boolean) {
+    if (!token) return;
+    const url = await loadMorningPdfBlob(report.id, token);
+    if (!url) return;
+    openMorningPdfUrl(url, asDownload ? morningPdfName(report.id) : undefined);
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
   return (
     <div
       className={cn(
@@ -245,24 +338,25 @@ function LibraryRow({
         </span>
       </button>
       <span className="flex flex-wrap items-center gap-2">
-        <a
-          href={`${inline}#toolbar=1`}
-          target="_blank"
-          rel="noreferrer"
+        <button
+          type="button"
+          onClick={() => void openPdf(false)}
+          disabled={!token}
           className="inline-flex h-9 items-center gap-1 rounded-md border border-rule px-2 font-mono text-[11px] text-tab"
         >
           <ExternalLink className="size-3.5" />
           Browser
-        </a>
+        </button>
         {download ? (
-          <a
-            href={`${inline}?dl=1`}
-            download={morningPdfName(report.id)}
+          <button
+            type="button"
+            onClick={() => void openPdf(true)}
+            disabled={!token}
             className="inline-flex h-9 items-center gap-1 rounded-md border border-rule px-2 font-mono text-[11px] text-tab"
           >
             <Download className="size-3.5" />
             PDF
-          </a>
+          </button>
         ) : null}
       </span>
     </div>
@@ -275,12 +369,15 @@ function GmMorningSection() {
   const risk = useGm((s) => s.risk);
   const liveUnlocked = useGm((s) => s.liveUnlocked);
   const error = useGm((s) => s.error);
+  const token = useOperator((s) => s.token);
   const [rows, setRows] = useState<DeskError[]>([]);
   useEffect(() => {
-    void fetchDeskErrors().then((list) => {
-      if (Array.isArray(list)) setRows(list.filter((r) => /gm/i.test(r.source) || /^gm:/i.test(r.msg)));
+    if (!token) return;
+    void fetchDeskErrors({ data: { token } }).then((res) => {
+      if (res.ok) setRows(res.errors.filter((r) => /gm/i.test(r.source) || /^gm:/i.test(r.msg)));
     });
-  }, []);
+  }, [token]);
+  const gmErrors = token ? rows : [];
   return (
     <Panel className="mt-4" kicker="GM" title={`${GM_NAME} morning`}>
       <p className="font-mono text-xs text-muted">
@@ -294,9 +391,9 @@ function GmMorningSection() {
         G M0D3 AUTO reads the live Coinbase tape with 7-B0T. Coinbase orders stay off until Live is unlocked.
       </p>
       {error ? <p className="mt-2 font-mono text-xs text-down">{error}</p> : null}
-      {rows.length ? (
+      {gmErrors.length ? (
         <ul className="mt-3 space-y-1.5">
-          {rows.slice(0, 8).map((r) => (
+          {gmErrors.slice(0, 8).map((r) => (
             <li key={r.id} className="font-mono text-xs">
               <span className={r.resolved ? "text-muted" : "text-sell"}>{r.resolved ? "green" : "error"}</span>
               {" · "}
@@ -678,12 +775,15 @@ function BadBotsMorningSection() {
 
 function ProblemsMorningSection() {
   const { snap } = useDeskTape();
+  const token = useOperator((s) => s.token);
   const [errors, setErrors] = useState<DeskError[]>([]);
   const [sim, setSim] = useState<{ status?: string; paused?: boolean; practiceKilled?: boolean } | null>(null);
   useEffect(() => {
-    void fetchDeskErrors().then((list) => {
-      if (Array.isArray(list)) setErrors(list);
-    });
+    if (token) {
+      void fetchDeskErrors({ data: { token } }).then((res) => {
+        if (res.ok) setErrors(res.errors);
+      });
+    }
     void fetch("/api/agent/ping", { headers: { accept: "application/json" } })
       .then((r) => r.json())
       .then((d: { paused?: boolean; ops?: { paused?: boolean }; liveSim?: { status?: string; practiceKilled?: boolean } }) => {
@@ -694,8 +794,8 @@ function ProblemsMorningSection() {
         });
       })
       .catch(() => setSim({ status: "LIVE", paused: false, practiceKilled: true }));
-  }, []);
-  const brief = morningProblems({ snap, errors, alignment: alignmentScore(), sim: sim ?? undefined });
+  }, [token]);
+  const brief = morningProblems({ snap, errors: token ? errors : [], alignment: alignmentScore(), sim: sim ?? undefined });
   return (
     <Panel className="mt-4" kicker="Ops" title="Problems found last 24 hours">
       <p className="font-mono text-xs text-muted">Autonomous 24/7 · sim start/stop · pulls follow sim · auto trade LOCKED</p>

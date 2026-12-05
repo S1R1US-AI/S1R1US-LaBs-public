@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { optionalXSession } from "./x-session";
+import { loadDeskErrorsForAdmin } from "./desk-errors.server";
 import type { LockId } from "./lock-status";
 
 export const fetchDesk = createServerFn({ method: "GET" })
@@ -76,25 +77,10 @@ export const rebuildDesk = createServerFn({ method: "POST" })
     ]).catch(() => loadSnapshot(false));
   });
 
-export const fetchDeskErrors = createServerFn({ method: "GET" }).handler(async () => {
-  const { listDeskErrors, recordDeskFails } = await import("./error-log");
-  const { dataPath, deskStateFile, readDeskFile } = await import("./data-path");
-  for (const p of [
-    dataPath(deskStateFile("desk-errors.json")),
-    dataPath(deskStateFile("desk-cycle.json")),
-    `${process.cwd()}/artifacts/desk-cycle.json`,
-  ]) {
-    try {
-      const raw = readDeskFile(p);
-      const j = JSON.parse(raw) as { rows?: { msg: string; at?: string }[]; stats?: { fails?: string[] } };
-      if (Array.isArray(j.rows) && j.rows.length) recordDeskFails(j.rows.map((r) => r.msg), j.rows[0]?.at);
-      if (j.stats?.fails?.length) recordDeskFails(j.stats.fails);
-    } catch {
-      /* missing */
-    }
-  }
-  return listDeskErrors();
-});
+export const fetchDeskErrors = createServerFn({ method: "POST" })
+  .middleware([optionalXSession])
+  .validator((input: { token: string }) => input)
+  .handler(async ({ data }) => loadDeskErrorsForAdmin(data.token));
 
 export const fetchSecurityBrief = createServerFn({ method: "POST" })
   .middleware([optionalXSession])

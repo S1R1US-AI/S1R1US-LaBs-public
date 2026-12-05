@@ -9,16 +9,14 @@ from pathlib import Path
 
 from fpdf import FPDF
 
-ROOT = Path("/workspace")
-PUBLIC = ROOT / "public"
+ROOT = Path(__file__).resolve().parent.parent
 SHOTS = ROOT / "screenshots"
 ARTIFACTS = ROOT / "artifacts"
 PDF_NAME = "S1R1US-Morning-Report.pdf"
 DOWNLOAD_NAME = "S1R1U$ M0rning R3p0rt.pdf"
-PDF_PATH = PUBLIC / PDF_NAME
+LIB_DIR = ROOT / "data" / "morning-lib"
+PDF_PATH = LIB_DIR / PDF_NAME
 ART_PATH = ARTIFACTS / PDF_NAME
-
-LIB_DIR = PUBLIC / "morning-lib"
 LIB_INDEX = ROOT / "data" / "morning-lib.json"
 KEEP = 14
 EST = timezone(timedelta(hours=-5))
@@ -88,7 +86,7 @@ def archive_report(now, pages: int):
     dest_pdf.write_bytes(PDF_PATH.read_bytes())
     thumbs = []
     for i in range(1, pages + 1):
-        src = PUBLIC / f"morning-report-{i}.jpg"
+        src = LIB_DIR / f"morning-report-{i}.jpg"
         if src.exists():
             dst = LIB_DIR / f"{rid}-{i}.jpg"
             dst.write_bytes(src.read_bytes())
@@ -183,7 +181,7 @@ def main():
     cb_ok = any(r.get("id") == "coinbase" and r.get("ok") for r in rows)
 
     SHOTS.mkdir(parents=True, exist_ok=True)
-    PUBLIC.mkdir(parents=True, exist_ok=True)
+    LIB_DIR.mkdir(parents=True, exist_ok=True)
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
 
     pdf = ReportPDF(format="Letter")
@@ -540,7 +538,7 @@ def main():
     for i, page in enumerate(doc, start=1):
         pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
         out = SHOTS / f"morning-report-{i}.png"
-        pub = PUBLIC / f"morning-report-{i}.jpg"
+        pub = LIB_DIR / f"morning-report-{i}.jpg"
         pix.save(str(out))
         # JPEG for the in-app page viewer
         pix.save(str(pub), output="jpeg", jpg_quality=85)
