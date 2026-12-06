@@ -11,7 +11,8 @@
     "@typescript-eslint/typescript-estree": {
       "minimatch": "^11.0.1"
     },
-    "cross-spawn": "7.1.1"
+    "cross-spawn": "7.1.1",
+    "unstorage": "2.0.0-alpha.11"
   },
   "scripts": {
     "dev": "node scripts/with-app-env.mjs vite dev --host 0.0.0.0 --port 8080",
