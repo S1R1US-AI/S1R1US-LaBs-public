@@ -31,6 +31,8 @@ import {
   parseYahooChartQuote,
   stampOf,
   withStrategyBackup,
+  yahooFallbackSymbols,
+  capitalHasData,
 } from "./free-sources";
 import type { FreeDataTape, FreeSourceStamp } from "./types";
 import type { AsiaTape, AsiaVenue, BtcHolder, Candle, CapitalTape, DatHolding, DeskSnapshot, EmRegion, EmTape, EmVenue, Filing, Flow, GoldBtcTape, HashRegion, Headline, HoldersTape, LeverageVenue, MacroTape, MetalHolding, Quote, RateSeries, StableYield, StrategyProduct, StrategyTape, WhalePrint } from "./types";
@@ -1565,9 +1567,9 @@ async function quotes(): Promise<Quote[]> {
   const have = new Set(out.map((q) => q.symbol.toUpperCase()));
   const missing = symbols.filter((s) => !have.has(s));
   // Yahoo v7 quotes now return 401; the v8 chart call on the same host family still works.
-  if (missing.length && missing.length <= 8 && !isDead("https://query2.finance.yahoo.com/")) {
+  if (missing.length && !isDead("https://query2.finance.yahoo.com/")) {
     const got = await Promise.allSettled(
-      missing.slice(0, 8).map((sym) =>
+      yahooFallbackSymbols(missing).map((sym) =>
         getJson<unknown>(
           `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=5d&interval=1d`,
           2000,
@@ -2811,7 +2813,7 @@ function stitchCore(
     predictionMarkets: prev?.predictionMarkets ?? [],
     asia: asia.kimchiPct != null || asia.venues.some((v) => v.lastUsd != null) ? asia : prev?.asia ?? asia,
     em: prev?.em ?? toEm(EMPTY_EM_RAW, tape.btc.price),
-    capital: cap.etfFlow != null || cap.dats.length ? cap : prev?.capital ?? cap,
+    capital: capitalHasData(cap) ? cap : prev?.capital ?? cap,
     pools: buildSlowCapital(quoteRows, venues),
     macro: prev?.macro ?? {
       tbill: emptySeries("tbill", "T-bill 3m"),
@@ -3031,7 +3033,7 @@ async function assembleFill(t0: number, core: DeskSnapshot) {
         .ozPerBtc != null
         ? goldBtcFromQuotes(core.btc.price, quotesLive, goldSpot?.usd, goldSpot?.source ?? undefined)
         : core.goldBtc,
-      capital: capital.dats.length || capital.etfFlow != null ? capital : core.capital,
+      capital: capitalHasData(capital) ? capital : core.capital,
       holders: {
         ...holders,
         gold: core.holders.gold.length ? core.holders.gold : holders.gold,

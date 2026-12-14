@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { DESK_POLL_MS, RELOAD_FORCE_MS } from "./poll";
 import { fetchDesk, rebuildDesk } from "./desk-rpc";
 import { forceRefreshToken } from "./auth-guards";
+import { freeDataKey } from "./free-sources";
 import type { DeskSnapshot } from "./types";
 
 const STORE = "s1r1us-desk-snap-v3";
@@ -124,6 +125,7 @@ function tapeKey(s: DeskSnapshot) {
     s.positioning.fundingRate ?? "",
     s.capital.etfFlow ?? "",
     s.asia.kimchiPct ?? "",
+    freeDataKey(s.freeData),
   ].join("|");
 }
 

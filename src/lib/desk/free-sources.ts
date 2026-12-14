@@ -9,7 +9,7 @@
  *
  * Display only. Nothing here feeds marks, fills, the stale-price halt or the brakes.
  */
-import type { BtcHolder, FreeSourceStamp, Headline, Quote } from "./types";
+import type { BtcHolder, CapitalTape, FreeDataTape, FreeSourceStamp, Headline, Quote } from "./types";
 
 export const FISCAL_DEBT_URL =
   "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/debt_to_penny?sort=-record_date&page%5Bsize%5D=1&fields=record_date,tot_pub_debt_out_amt,debt_held_public_amt,intragov_hold_amt";
@@ -280,22 +280,82 @@ export function parseYahooChartQuote(raw: unknown, symbol: string): Quote | null
   };
 }
 
-/** Strategy ledger backs up the Bitbo row: only added when Bitbo has no Strategy row. */
+const STRATEGY_NAME_RE = /\b(micro)?strategy\b|\bmstr\b/i;
+
+/** True for a row this module inserted from the Strategy ledger (not a Bitbo row). */
+export function isLedgerBackupRow(h: BtcHolder): boolean {
+  return h.url === STRATEGY_LEDGER_URL;
+}
+
+function reRank(rows: BtcHolder[]): BtcHolder[] {
+  return [...rows]
+    .sort((a, b) => b.btc - a.btc)
+    .slice(0, 20)
+    .map((h, i) => ({ ...h, rank: i + 1 }));
+}
+
+/**
+ * Strategy ledger backs up the Bitbo row: only added when Bitbo has no Strategy row.
+ * The list passed in can be last cycle's output, so any earlier ledger row is removed first:
+ * it never counts as a primary Strategy row, it is refreshed from the current ledger,
+ * and it is dropped when the ledger is missing or stale.
+ */
 export function withStrategyBackup(holders: BtcHolder[], ledger: StrategyLedger | null, now: number): BtcHolder[] {
-  if (!ledger || isStale(ledger.asOf, now, MAX_AGE_MS.strategy)) return holders;
-  if (holders.some((h) => /\b(micro)?strategy\b|\bmstr\b/i.test(h.name))) return holders;
+  const primary = holders.filter((h) => !isLedgerBackupRow(h));
+  const hadBackup = primary.length !== holders.length;
+  const usable = ledger && !isStale(ledger.asOf, now, MAX_AGE_MS.strategy) ? ledger : null;
+  if (!usable || primary.some((h) => STRATEGY_NAME_RE.test(h.name))) {
+    return hadBackup ? reRank(primary) : holders;
+  }
   const row: BtcHolder = {
     rank: 0,
     name: "Strategy",
-    btc: ledger.btc,
+    btc: usable.btc,
     usd: null,
     sharePct: null,
     country: "US",
     held: "Public company treasury",
     url: STRATEGY_LEDGER_URL,
   };
-  return [...holders, row]
-    .sort((a, b) => b.btc - a.btc)
-    .slice(0, 20)
-    .map((h, i) => ({ ...h, rank: i + 1 }));
+  return reRank([...primary, row]);
+}
+
+/** Most Yahoo chart calls made to fill quotes a partial CNBC reply left out. */
+export const YAHOO_FALLBACK_MAX = 8;
+
+/** Symbols to ask Yahoo for: always a bounded slice, however many CNBC left out. */
+export function yahooFallbackSymbols(missing: readonly string[]): string[] {
+  return missing.slice(0, YAHOO_FALLBACK_MAX);
+}
+
+/**
+ * True when a capital pull carries anything worth keeping: ETF flow, DAT rows, ETF holdings
+ * or at least one bar with a value. Each part counts on its own, so a missing DAT section
+ * never throws away fresh ETF holdings or exchange bars.
+ */
+export function capitalHasData(cap: CapitalTape): boolean {
+  return cap.etfFlow != null || cap.dats.length > 0 || cap.etfs.length > 0 || cap.bars.some((b) => b.usd != null);
+}
+
+/** Change key for the free-source readings, so the client passes on updates that touch only these. */
+export function freeDataKey(fd: FreeDataTape | undefined | null): string {
+  if (!fd) return "";
+  return JSON.stringify([
+    fd.debt ? [fd.debt.totalUsd, fd.debt.publicUsd, fd.debt.intragovUsd, fd.debt.asOf] : null,
+    fd.strategyLedger
+      ? [fd.strategyLedger.btc, fd.strategyLedger.avgCostUsd, fd.strategyLedger.lastBuyBtc, fd.strategyLedger.asOf]
+      : null,
+    fd.cmc.map((q) => [q.symbol, q.price, q.changePct24h, q.lastUpdated]),
+    fd.cmcBtcGapPct,
+    fd.stamps.map((x) => [x.id, x.asOf, x.ok, x.stale, x.note]),
+  ]);
+}
+
+/** Debt panel reading: marked stale when the fiscal stamp is missing or stale. */
+export function debtStatus(fd: FreeDataTape | undefined | null): { stale: boolean; hint: string } | null {
+  const debt = fd?.debt;
+  if (!fd || !debt) return null;
+  const st = fd.stamps.find((x) => x.id === "fiscal");
+  const stale = !st || st.stale;
+  return { stale, hint: `${debt.asOf}${stale ? " · Stale: not refreshed" : ""} · ${ATTRIBUTION.fiscal}` };
 }

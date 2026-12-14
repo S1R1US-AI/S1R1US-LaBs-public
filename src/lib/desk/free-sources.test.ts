@@ -12,6 +12,12 @@ import {
   parseYahooChartQuote,
   stampOf,
   withStrategyBackup,
+  isLedgerBackupRow,
+  yahooFallbackSymbols,
+  YAHOO_FALLBACK_MAX,
+  capitalHasData,
+  freeDataKey,
+  debtStatus,
 } from "./free-sources.ts";
 
 // Fixtures are trimmed copies of live responses captured 2026-11-20. No network in tests.
@@ -150,4 +156,85 @@ test("Strategy ledger only backs up a missing Bitbo row", () => {
   assert.equal(out[1]!.rank, 2);
   assert.equal(out.length, 3);
   assert.deepEqual(withStrategyBackup(without, { ...ledger, asOf: "2026-09-01" }, NOW), without, "stale ledger ignored");
+});
+
+test("Ledger backup row is replaced, refreshed and expired across cycles", () => {
+  const ledger = parseStrategyLedger(LEDGER_HTML)!;
+  const base = { usd: null, sharePct: null, country: "US", held: "x", url: "https://bitbo.io/" };
+  const without = [
+    { ...base, rank: 1, name: "MARA Holdings", btc: 60000 },
+    { ...base, rank: 2, name: "Tesla", btc: 11000 },
+  ];
+  const first = withStrategyBackup(without, ledger, NOW);
+  assert.equal(first.filter(isLedgerBackupRow).length, 1);
+  // Bitbo failed: last cycle's list (with the backup) comes back in with a newer ledger.
+  const newer = { ...ledger, btc: ledger.btc + 5000 };
+  const second = withStrategyBackup(first, newer, NOW);
+  const backups = second.filter(isLedgerBackupRow);
+  assert.equal(backups.length, 1, "never duplicated");
+  assert.equal(backups[0]!.btc, newer.btc, "newer ledger balance replaces the old backup");
+  assert.deepEqual(second.map((h) => h.rank), [1, 2, 3]);
+  // Ledger now stale or missing: the old backup is dropped and ranks close up.
+  const stale = withStrategyBackup(second, { ...ledger, asOf: "2026-09-01" }, NOW);
+  assert.equal(stale.filter(isLedgerBackupRow).length, 0, "stale ledger expires the backup");
+  assert.deepEqual(stale.map((h) => [h.name, h.rank]), [["MARA Holdings", 1], ["Tesla", 2]]);
+  const gone = withStrategyBackup(second, null, NOW);
+  assert.equal(gone.filter(isLedgerBackupRow).length, 0, "missing ledger expires the backup");
+  // A real Bitbo Strategy row returns: the backup is removed and Bitbo wins.
+  const bitbo = [...second, { ...base, rank: 9, name: "Strategy", btc: 849000 }];
+  const back = withStrategyBackup(bitbo, newer, NOW);
+  assert.equal(back.filter(isLedgerBackupRow).length, 0);
+  assert.equal(back.filter((h) => h.name === "Strategy").length, 1);
+  assert.equal(back[0]!.url, "https://bitbo.io/");
+});
+
+test("Yahoo fallback still runs, bounded, when CNBC leaves out many symbols", () => {
+  const many = Array.from({ length: 23 }, (_, i) => "S" + i);
+  assert.equal(yahooFallbackSymbols(many).length, YAHOO_FALLBACK_MAX);
+  assert.deepEqual(yahooFallbackSymbols(many), many.slice(0, 8));
+  assert.deepEqual(yahooFallbackSymbols(["A", "B"]), ["A", "B"]);
+  assert.deepEqual(yahooFallbackSymbols([]), []);
+});
+
+test("Capital merge keeps ETF holdings or bars without DAT rows", () => {
+  const empty = { asOf: null, source: "x", bars: [], dats: [], etfs: [], etfFlow: null };
+  assert.equal(capitalHasData(empty), false);
+  const bar = { id: "coinbase" as const, name: "Coinbase", usd: 1e9, note: "" };
+  assert.equal(capitalHasData({ ...empty, bars: [{ ...bar, usd: null }] }), false, "null bars alone are empty");
+  assert.equal(capitalHasData({ ...empty, bars: [bar] }), true, "exchange bars alone count");
+  assert.equal(capitalHasData({ ...empty, etfs: [{ name: "IBIT", ticker: "IBIT", btc: 1, usd: 1 }] }), true, "ETF holdings alone count");
+  assert.equal(capitalHasData({ ...empty, dats: [{ name: "D", ticker: "D", btc: 1, usd: 1 }] }), true);
+  assert.equal(capitalHasData({ ...empty, etfFlow: 0 }), true);
+});
+
+const FD = {
+  debt: { totalUsd: 4e13, publicUsd: 3e13, intragovUsd: 1e13, asOf: "2026-11-18" },
+  strategyLedger: null,
+  cmc: [{ symbol: "BTC", price: 85000, changePct24h: 1, lastUpdated: "2026-11-20T21:10:00.000Z" }],
+  cmcBtcGapPct: 0.1,
+  stamps: [
+    { id: "fiscal" as const, source: "s", sourceUrl: "u", asOf: "2026-11-18", ok: true, stale: false, note: "" },
+  ],
+};
+
+test("Free-data change key moves when only free readings change", () => {
+  const k = freeDataKey(FD);
+  assert.equal(freeDataKey(structuredClone(FD)), k, "same readings, same key");
+  assert.notEqual(freeDataKey({ ...FD, debt: { ...FD.debt, totalUsd: 4.1e13 } }), k, "debt");
+  assert.notEqual(freeDataKey({ ...FD, cmc: [{ ...FD.cmc[0]!, price: 86000 }] }), k, "CMC quote");
+  assert.notEqual(freeDataKey({ ...FD, stamps: [{ ...FD.stamps[0]!, stale: true }] }), k, "source health stamp");
+  assert.notEqual(freeDataKey({ ...FD, cmcBtcGapPct: 0.2 }), k, "gap");
+  assert.equal(freeDataKey(undefined), "");
+});
+
+test("Debt reading shows a stale marker from the fiscal stamp", () => {
+  const fresh = debtStatus(FD)!;
+  assert.equal(fresh.stale, false);
+  assert.ok(!/stale/i.test(fresh.hint));
+  const stale = debtStatus({ ...FD, stamps: [{ ...FD.stamps[0]!, ok: false, stale: true }] })!;
+  assert.equal(stale.stale, true);
+  assert.match(stale.hint, /Stale/);
+  assert.equal(debtStatus({ ...FD, stamps: [] })!.stale, true, "no stamp counts as stale");
+  assert.equal(debtStatus({ ...FD, debt: null }), null);
+  assert.equal(debtStatus(undefined), null);
 });
