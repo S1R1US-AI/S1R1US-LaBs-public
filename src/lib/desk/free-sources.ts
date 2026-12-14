@@ -265,9 +265,11 @@ export function parseYahooChartQuote(raw: unknown, symbol: string): Quote | null
   const rawPct = meta?.regularMarketChangePercent;
   let changePct: number | null = typeof rawPct === "number" && Number.isFinite(rawPct) ? rawPct : null;
   if (changePct == null) {
-    const closes = (res?.indicators?.quote?.[0]?.close ?? []).filter((n): n is number => n != null && Number.isFinite(n));
+    // Candle positions matter: the last candle is the current session (its close may still be null),
+    // so the previous close is the candle right before it, and only when that one has a real close.
+    const closes = res?.indicators?.quote?.[0]?.close ?? [];
     const prev = closes.length >= 2 ? closes[closes.length - 2] : undefined;
-    if (prev && prev > 0) changePct = ((last - prev) / prev) * 100;
+    if (typeof prev === "number" && Number.isFinite(prev) && prev > 0) changePct = ((last - prev) / prev) * 100;
   }
   const t = Number(meta?.regularMarketTime);
   return {
@@ -329,12 +331,29 @@ export function yahooFallbackSymbols(missing: readonly string[]): string[] {
 }
 
 /**
- * True when a capital pull carries anything worth keeping: ETF flow, DAT rows, ETF holdings
- * or at least one bar with a value. Each part counts on its own, so a missing DAT section
- * never throws away fresh ETF holdings or exchange bars.
+ * Merge a capital pull over the last good one, one section at a time. A section the new pull
+ * has no data for (no DAT rows, no ETF rows, a bar without a value) keeps its saved value, and a
+ * section the pull does have replaces the saved one. So one exchange bar can never wipe saved holdings.
  */
-export function capitalHasData(cap: CapitalTape): boolean {
-  return cap.etfFlow != null || cap.dats.length > 0 || cap.etfs.length > 0 || cap.bars.some((b) => b.usd != null);
+export function mergeCapital(prev: CapitalTape | undefined | null, next: CapitalTape): CapitalTape {
+  if (!prev) return next;
+  const saved = new Map(prev.bars.map((b) => [b.id, b]));
+  const inNext = new Set(next.bars.map((b) => b.id));
+  const bars = [
+    ...next.bars.map((b) => {
+      const old = saved.get(b.id);
+      return b.usd == null && old?.usd != null ? old : b;
+    }),
+    ...prev.bars.filter((b) => !inNext.has(b.id)),
+  ];
+  return {
+    asOf: next.asOf ?? prev.asOf,
+    source: next.source,
+    bars,
+    dats: next.dats.length ? next.dats : prev.dats,
+    etfs: next.etfs.length ? next.etfs : prev.etfs,
+    etfFlow: next.etfFlow ?? prev.etfFlow,
+  };
 }
 
 /** Change key for the free-source readings, so the client passes on updates that touch only these. */
@@ -349,6 +368,19 @@ export function freeDataKey(fd: FreeDataTape | undefined | null): string {
     fd.cmcBtcGapPct,
     fd.stamps.map((x) => [x.id, x.asOf, x.ok, x.stale, x.note]),
   ]);
+}
+
+/** What the debt tile shows: label, value, hint and text color class. Stale reads muted, fresh reads yellow. */
+export function debtTile(fd: FreeDataTape | undefined | null): { label: string; value: string; hint: string; tone: string; stale: boolean } | null {
+  const status = debtStatus(fd);
+  if (!fd?.debt || !status) return null;
+  return {
+    label: status.stale ? "U.S. debt (total public) · stale" : "U.S. debt (total public)",
+    value: `$${(fd.debt.totalUsd / 1e12).toFixed(2)}T`,
+    hint: status.hint,
+    tone: status.stale ? "text-muted" : "text-y30",
+    stale: status.stale,
+  };
 }
 
 /** Debt panel reading: marked stale when the fiscal stamp is missing or stale. */

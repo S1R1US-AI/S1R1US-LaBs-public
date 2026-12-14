@@ -15,10 +15,12 @@ import {
   isLedgerBackupRow,
   yahooFallbackSymbols,
   YAHOO_FALLBACK_MAX,
-  capitalHasData,
+  mergeCapital,
   freeDataKey,
   debtStatus,
+  debtTile,
 } from "./free-sources.ts";
+import type { CapitalTape } from "./types.ts";
 
 // Fixtures are trimmed copies of live responses captured 2026-11-20. No network in tests.
 const DEBT = {
@@ -141,6 +143,22 @@ test("Yahoo v8 chart quote carries market time", () => {
   assert.equal(parseYahooChartQuote({ chart: { result: [] } }, "MSTR"), null);
 });
 
+test("Yahoo v8 chart day change uses the candle right before the current one", () => {
+  const chart = (close: (number | null)[], price: number) => ({
+    chart: { result: [{ meta: { regularMarketPrice: price }, indicators: { quote: [{ close }] } }] },
+  });
+  const pct = (close: (number | null)[], price: number) => parseYahooChartQuote(chart(close, price), "X")!.changePct;
+  // The current session's close is still null: the previous close is 100, not the one before it (95).
+  assert.ok(Math.abs(pct([95, 100, null], 105)! - 5) < 1e-9, "105 against 100 is 5%, not 10.53%");
+  // The current session's close is filled in: same previous close.
+  assert.ok(Math.abs(pct([95, 100, 105], 105)! - 5) < 1e-9);
+  // The candle right before the current one has no close: no change is shown rather than a guess from older days.
+  assert.equal(pct([95, null, 105], 105), null);
+  assert.equal(pct([95, null, null], 105), null);
+  assert.equal(pct([105], 105), null, "one candle has no previous close");
+  assert.equal(pct([0, 105], 105), null, "a zero previous close is refused");
+});
+
 test("Strategy ledger only backs up a missing Bitbo row", () => {
   const ledger = parseStrategyLedger(LEDGER_HTML)!;
   const base = { usd: null, sharePct: null, country: "US", held: "x", url: "https://bitbo.io/" };
@@ -196,15 +214,50 @@ test("Yahoo fallback still runs, bounded, when CNBC leaves out many symbols", ()
   assert.deepEqual(yahooFallbackSymbols([]), []);
 });
 
-test("Capital merge keeps ETF holdings or bars without DAT rows", () => {
-  const empty = { asOf: null, source: "x", bars: [], dats: [], etfs: [], etfFlow: null };
-  assert.equal(capitalHasData(empty), false);
-  const bar = { id: "coinbase" as const, name: "Coinbase", usd: 1e9, note: "" };
-  assert.equal(capitalHasData({ ...empty, bars: [{ ...bar, usd: null }] }), false, "null bars alone are empty");
-  assert.equal(capitalHasData({ ...empty, bars: [bar] }), true, "exchange bars alone count");
-  assert.equal(capitalHasData({ ...empty, etfs: [{ name: "IBIT", ticker: "IBIT", btc: 1, usd: 1 }] }), true, "ETF holdings alone count");
-  assert.equal(capitalHasData({ ...empty, dats: [{ name: "D", ticker: "D", btc: 1, usd: 1 }] }), true);
-  assert.equal(capitalHasData({ ...empty, etfFlow: 0 }), true);
+test("Capital merge fills each section on its own and never lets partial data erase saved holdings", () => {
+  const holding = (name: string) => ({ name, ticker: name, btc: 10, usd: 1e6 });
+  const saved: CapitalTape = {
+    asOf: "2026-11-19",
+    source: "saved",
+    bars: [
+      { id: "etf", name: "ETF", usd: 5e10, note: "saved etf" },
+      { id: "dat", name: "DAT", usd: 3e10, note: "saved dat" },
+      { id: "coinbase", name: "Coinbase", usd: 1e9, note: "saved cb" },
+    ],
+    dats: [holding("D1")],
+    etfs: [holding("E1")],
+    etfFlow: 7,
+  };
+  const empty: CapitalTape = { asOf: null, source: "new", bars: [], dats: [], etfs: [], etfFlow: null };
+  assert.deepEqual(mergeCapital(undefined, empty), empty, "nothing saved: the pull is used as is");
+  // Only one exchange bar came back (the holdings page failed): holdings and their bars stay.
+  const oneBar = mergeCapital(saved, {
+    ...empty,
+    bars: [
+      { id: "etf", name: "ETF", usd: null, note: "ETF holdings unavailable" },
+      { id: "dat", name: "DAT", usd: null, note: "Public-company treasuries unavailable" },
+      { id: "coinbase", name: "Coinbase", usd: 2e9, note: "new cb" },
+    ],
+  });
+  assert.deepEqual(oneBar.dats, saved.dats);
+  assert.deepEqual(oneBar.etfs, saved.etfs);
+  assert.deepEqual(oneBar.bars.map((b) => [b.id, b.usd, b.note]), [
+    ["etf", 5e10, "saved etf"],
+    ["dat", 3e10, "saved dat"],
+    ["coinbase", 2e9, "new cb"],
+  ]);
+  assert.equal(oneBar.etfFlow, 7);
+  assert.equal(oneBar.source, "new");
+  // Only the ETF rows came back: ETF section is new, DAT rows and bars stay.
+  const etfOnly = mergeCapital(saved, { ...empty, etfs: [holding("E2")], bars: [{ id: "etf", name: "ETF", usd: 6e10, note: "new etf" }] });
+  assert.deepEqual(etfOnly.etfs, [holding("E2")]);
+  assert.deepEqual(etfOnly.dats, saved.dats);
+  assert.deepEqual(etfOnly.bars.map((b) => [b.id, b.usd]), [["etf", 6e10], ["dat", 3e10], ["coinbase", 1e9]]);
+  // A full new pull replaces everything it carries.
+  const full = mergeCapital(saved, { ...empty, dats: [holding("D2")], etfs: [holding("E2")], etfFlow: 0, bars: [{ id: "dat", name: "DAT", usd: 4e10, note: "n" }] });
+  assert.deepEqual([full.dats, full.etfs, full.etfFlow], [[holding("D2")], [holding("E2")], 0]);
+  // Saved bars the new pull does not list at all stay too.
+  assert.deepEqual(mergeCapital(saved, empty).bars, saved.bars);
 });
 
 const FD = {
@@ -237,6 +290,21 @@ test("Debt reading shows a stale marker from the fiscal stamp", () => {
   assert.equal(debtStatus({ ...FD, stamps: [] })!.stale, true, "no stamp counts as stale");
   assert.equal(debtStatus({ ...FD, debt: null }), null);
   assert.equal(debtStatus(undefined), null);
+});
+
+test("Debt tile: fresh reads yellow with a plain label, stale reads muted with a stale label", () => {
+  const fresh = debtTile(FD)!;
+  assert.deepEqual([fresh.label, fresh.tone, fresh.stale], ["U.S. debt (total public)", "text-y30", false]);
+  assert.equal(fresh.value, "$40.00T");
+  assert.ok(!/stale/i.test(fresh.hint));
+  const staleFd = { ...FD, stamps: [{ ...FD.stamps[0]!, stale: true }] };
+  const stale = debtTile(staleFd)!;
+  assert.deepEqual([stale.label, stale.tone, stale.stale], ["U.S. debt (total public) · stale", "text-muted", true]);
+  assert.match(stale.hint, /Stale: not refreshed/);
+  const noStamp = debtTile({ ...FD, stamps: [] })!;
+  assert.deepEqual([noStamp.label, noStamp.tone], ["U.S. debt (total public) · stale", "text-muted"], "no stamp counts as stale");
+  assert.equal(debtTile({ ...FD, debt: null }), null);
+  assert.equal(debtTile(undefined), null);
 });
 
 test("isStale edge: exactly the max age is fresh, one millisecond older is stale", () => {

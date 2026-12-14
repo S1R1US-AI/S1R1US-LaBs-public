@@ -32,7 +32,7 @@ import {
   stampOf,
   withStrategyBackup,
   yahooFallbackSymbols,
-  capitalHasData,
+  mergeCapital,
 } from "./free-sources";
 import type { FreeDataTape, FreeSourceStamp } from "./types";
 import type { AsiaTape, AsiaVenue, BtcHolder, Candle, CapitalTape, DatHolding, DeskSnapshot, EmRegion, EmTape, EmVenue, Filing, Flow, GoldBtcTape, HashRegion, Headline, HoldersTape, LeverageVenue, MacroTape, MetalHolding, Quote, RateSeries, StableYield, StrategyProduct, StrategyTape, WhalePrint } from "./types";
@@ -179,12 +179,16 @@ async function readCapped(res: Response, max: number): Promise<string> {
   return out;
 }
 
-async function getText(url: string, ms = 2500, extra: HeadersInit = {}): Promise<string> {
+/**
+ * `fresh` is for readings that report their own source health: it never answers an expired entry
+ * with the old text, and a failed refresh rejects (the old entry keeps its real age).
+ */
+async function getText(url: string, ms = 2500, extra: HeadersInit = {}, fresh = false): Promise<string> {
   pruneTextCache();
   if (isDead(url)) {
     cycleStats.skipped += 1;
     const hit = textCache.get(url);
-    if (hit?.value) return hit.value;
+    if (hit?.value && !fresh) return hit.value;
     throw new Error(`dead host ${hostOf(url)}`);
   }
   const ttl = ttlFor(url);
@@ -197,7 +201,7 @@ async function getText(url: string, ms = 2500, extra: HeadersInit = {}): Promise
       hit.pending,
       sleepMs(ms).then(() => {
         const cur = textCache.get(key);
-        if (cur?.value) return cur.value;
+        if (cur?.value && !fresh) return cur.value;
         throw new Error(`timeout ${hostOf(url)}`);
       }),
     ]);
@@ -241,6 +245,11 @@ async function getText(url: string, ms = 2500, extra: HeadersInit = {}): Promise
       if (/timeout|abort|dead|403|401|429|451/i.test(msg) && !/slot timeout/i.test(msg)) {
         markDead(url, /stlouisfed|fred|yahoo|llama|mempool\.space|bybit|hyperliquid|binance/.test(url) ? 180_000 : 90_000);
       }
+      if (fresh) {
+        if (hit?.value) textCache.set(key, hit);
+        else textCache.delete(key);
+        throw e;
+      }
       const prev = textCache.get(key);
       if (prev?.value) return prev.value;
       textCache.delete(key);
@@ -250,20 +259,20 @@ async function getText(url: string, ms = 2500, extra: HeadersInit = {}): Promise
     }
   })();
   void pending.catch(() => undefined);
-  textCache.set(key, { at: Date.now(), ttl, value: hit?.value, pending });
-  if (hit?.value) return hit.value;
+  textCache.set(key, { at: fresh && hit ? hit.at : Date.now(), ttl, value: hit?.value, pending });
+  if (hit?.value && !fresh) return hit.value;
   return Promise.race([
     pending,
     sleepMs(ms).then(() => {
       const cur = textCache.get(key);
-      if (cur?.value) return cur.value;
+      if (cur?.value && !fresh) return cur.value;
       throw new Error(`timeout ${hostOf(url)}`);
     }),
   ]);
 }
 
-async function getJson<T>(url: string, ms = 2500, extra: HeadersInit = {}): Promise<T> {
-  const text = await getText(url, ms, { Accept: "application/json", ...extra });
+async function getJson<T>(url: string, ms = 2500, extra: HeadersInit = {}, fresh = false): Promise<T> {
+  const text = await getText(url, ms, { Accept: "application/json", ...extra }, fresh);
   return JSON.parse(text) as T;
 }
 
@@ -2813,7 +2822,7 @@ function stitchCore(
     predictionMarkets: prev?.predictionMarkets ?? [],
     asia: asia.kimchiPct != null || asia.venues.some((v) => v.lastUsd != null) ? asia : prev?.asia ?? asia,
     em: prev?.em ?? toEm(EMPTY_EM_RAW, tape.btc.price),
-    capital: capitalHasData(cap) ? cap : prev?.capital ?? cap,
+    capital: mergeCapital(prev?.capital, cap),
     pools: buildSlowCapital(quoteRows, venues),
     macro: prev?.macro ?? {
       tbill: emptySeries("tbill", "T-bill 3m"),
@@ -2849,17 +2858,17 @@ function stitchCore(
   return snapshot;
 }
 
-let cmcCache: { t: number; v: FreeDataTape["cmc"] } | null = null;
-
-/** CoinMarketCap Basic. Server only: the key is read on the server and never leaves this process. */
+/**
+ * CoinMarketCap Basic. Server only: the key is read on the server and never leaves this process.
+ * One cache layer: the text cache keeps a reply for CMC_CACHE_MS (see ttlFor). Once it expires the call
+ * waits for the new reply (fresh), and a failed call rejects so the caller keeps its last readings.
+ */
 async function cmcQuotes(): Promise<{ rows: FreeDataTape["cmc"]; note: string }> {
   const key = (process.env[CMC_KEY_ENV] ?? "").trim();
-  if (!key) return { rows: cmcCache?.v ?? [], note: "key not set" };
-  if (cmcCache && Date.now() - cmcCache.t < CMC_CACHE_MS) return { rows: cmcCache.v, note: "" };
-  const j = await getJson<unknown>(`${CMC_QUOTES_URL}?symbol=${CMC_SYMBOLS.join(",")}`, 2500, { [CMC_HEADER]: key });
+  if (!key) return { rows: [], note: "key not set" };
+  const j = await getJson<unknown>(`${CMC_QUOTES_URL}?symbol=${CMC_SYMBOLS.join(",")}`, 2500, { [CMC_HEADER]: key }, true);
   const rows = parseCmcQuotes(j);
   if (!rows.length) throw new Error("empty cmc");
-  cmcCache = { t: Date.now(), v: rows };
   return { rows, note: "" };
 }
 
@@ -2872,9 +2881,10 @@ function failNote(r: PromiseSettledResult<unknown>): string {
 /** Free sources (Treasury debt, Strategy ledger, CoinMarketCap). Fail soft, keep last good. */
 async function freeDataTape(btcPrice: number | null, prev: FreeDataTape | undefined): Promise<FreeDataTape> {
   const [debtR, ledR, cmcR] = await Promise.allSettled([
-    getJson<unknown>(FISCAL_DEBT_URL, 2500).then(parseTreasuryDebt),
+    // fresh: a failed refresh must reach the health stamp, not come back as the old reading.
+    getJson<unknown>(FISCAL_DEBT_URL, 2500, {}, true).then(parseTreasuryDebt),
     // Strategy's edge rejects the .local contact in the shared UA; same honest product name, no contact.
-    getText(STRATEGY_LEDGER_URL, 2500, { Accept: "text/html", "User-Agent": "S1R1US-Lab/1.0 (bitcoin accumulator research)" }).then(parseStrategyLedger),
+    getText(STRATEGY_LEDGER_URL, 2500, { Accept: "text/html", "User-Agent": "S1R1US-Lab/1.0 (bitcoin accumulator research)" }, true).then(parseStrategyLedger),
     cmcQuotes(),
   ]);
   const now = Date.now();
@@ -3033,7 +3043,7 @@ async function assembleFill(t0: number, core: DeskSnapshot) {
         .ozPerBtc != null
         ? goldBtcFromQuotes(core.btc.price, quotesLive, goldSpot?.usd, goldSpot?.source ?? undefined)
         : core.goldBtc,
-      capital: capitalHasData(capital) ? capital : core.capital,
+      capital: mergeCapital(core.capital, capital),
       holders: {
         ...holders,
         gold: core.holders.gold.length ? core.holders.gold : holders.gold,
@@ -3071,3 +3081,23 @@ async function assembleFill(t0: number, core: DeskSnapshot) {
     logCycle({ phase: "fill-fail", err: e instanceof Error ? e.message : String(e) });
   }
 }
+
+/** Entry points the tests drive with a stubbed network. Nothing else should import this. */
+export const deskInternals = {
+  quotes,
+  cmcQuotes,
+  freeDataTape,
+  stitchCore,
+  assembleFill,
+  skeletonSnapshot,
+  liveSnapshot: () => snapCache?.value,
+  setSnapshot(value: DeskSnapshot) {
+    snapCache = { at: Date.now(), value };
+  },
+  reset() {
+    textCache.clear();
+    deadUntil.clear();
+    snapCache = null;
+    resetSlots();
+  },
+};
