@@ -238,3 +238,53 @@ test("Debt reading shows a stale marker from the fiscal stamp", () => {
   assert.equal(debtStatus({ ...FD, debt: null }), null);
   assert.equal(debtStatus(undefined), null);
 });
+
+test("isStale edge: exactly the max age is fresh, one millisecond older is stale", () => {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  assert.equal(isStale(iso(NOW - MAX_AGE_MS.cmc), NOW, MAX_AGE_MS.cmc), false, "exactly at the limit");
+  assert.equal(isStale(iso(NOW - MAX_AGE_MS.cmc - 1), NOW, MAX_AGE_MS.cmc), true, "1 ms past the limit");
+  const day = Date.parse("2026-11-18T00:00:00Z");
+  assert.equal(isStale("2026-11-18", day + MAX_AGE_MS.fiscal, MAX_AGE_MS.fiscal), false, "fiscal day at the limit");
+  assert.equal(isStale("2026-11-18", day + MAX_AGE_MS.fiscal + 1, MAX_AGE_MS.fiscal), true, "fiscal day 1 ms past");
+  assert.equal(isStale(iso(NOW + 86_400_000), NOW, MAX_AGE_MS.fiscal), false, "exactly one day ahead is allowed");
+  assert.equal(isStale(iso(NOW + 86_400_000 + 1), NOW, MAX_AGE_MS.fiscal), true, "more than one day ahead is not trusted");
+  assert.equal(isStale("not a date", NOW, MAX_AGE_MS.fiscal), true, "unparseable timestamp");
+});
+
+test("Treasury debt refuses a zero, negative or bracketed-negative total", () => {
+  const row = (extra: Record<string, unknown>) => ({ data: [{ record_date: "2026-11-18", tot_pub_debt_out_amt: "1000", ...extra }] });
+  assert.equal(parseTreasuryDebt(row({ tot_pub_debt_out_amt: "0" })), null, "zero total");
+  assert.equal(parseTreasuryDebt(row({ tot_pub_debt_out_amt: 0 })), null, "numeric zero total");
+  assert.equal(parseTreasuryDebt(row({ tot_pub_debt_out_amt: "-5" })), null, "negative total");
+  assert.equal(parseTreasuryDebt(row({ tot_pub_debt_out_amt: "(1,000)" })), null, "bracketed negative total");
+  assert.equal(parseTreasuryDebt(row({ record_date: "soon" })), null, "no usable record date");
+  assert.equal(parseTreasuryDebt(row({}))!.totalUsd, 1000);
+});
+
+test("Bracketed negatives read as negative, dashes and blanks as missing", () => {
+  const d = parseTreasuryDebt({
+    data: [{ record_date: "2026-11-18", tot_pub_debt_out_amt: "$ 1,000", debt_held_public_amt: "($1,234.50)", intragov_hold_amt: "-" }],
+  })!;
+  assert.equal(d.totalUsd, 1000);
+  assert.equal(d.publicUsd, -1234.5, "brackets mean negative");
+  assert.equal(d.intragovUsd, null, "a lone dash is missing");
+  const html = LEDGER_HTML.replace("<td>485</td>", "<td>(485)</td>").replace("<td>$ 68,887</td>", "<td>($ 68,887)</td>");
+  const l = parseStrategyLedger(html)!;
+  assert.equal(l.lastBuyBtc, -485, "ledger brackets mean negative");
+  assert.equal(l.lastBuyPriceUsd, -68887);
+});
+
+test("CoinMarketCap rows with no source time are refused", () => {
+  const usd = (extra: Record<string, unknown>) => ({ price: 100, percent_change_24h: 1, ...extra });
+  const q = parseCmcQuotes({
+    data: {
+      NOTIME: [{ symbol: "NOTIME", quote: { USD: usd({}) } }],
+      EMPTYTIME: [{ symbol: "EMPTYTIME", quote: { USD: usd({ last_updated: "" }) } }],
+      BADTIME: [{ symbol: "BADTIME", quote: { USD: usd({ last_updated: "soon" }) } }],
+      OUTER: [{ symbol: "OUTER", last_updated: "2026-11-20T21:00:00.000Z", quote: { USD: usd({}) } }],
+      ZERO: [{ symbol: "ZERO", quote: { USD: { price: 0, last_updated: "2026-11-20T21:00:00.000Z" } } }],
+    },
+  });
+  assert.deepEqual(q.map((x) => x.symbol), ["OUTER"], "only the row with a parseable source time survives");
+  assert.equal(q[0]!.lastUpdated, "2026-11-20T21:00:00.000Z", "falls back to the outer last_updated");
+});

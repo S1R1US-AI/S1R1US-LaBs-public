@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { guardedFetch } from "./net-guard.ts";
+import { assertOutbound, guardedFetch, hostAllowed } from "./net-guard.ts";
 import { CMC_HEADER } from "./free-sources.ts";
 
 type Call = { url: string; headerNames: string[] };
@@ -68,4 +68,26 @@ test("guardedFetch keeps the CoinMarketCap key header on a same-host redirect", 
   assert.equal(calls.length, 2);
   assert.equal(calls[1]!.url, "https://pro-api.coinmarketcap.com/to");
   assert.equal(calls[1]!.headerNames.includes(CMC_HEADER.toLowerCase()), true);
+});
+
+test("the three removed hosts are refused by the outbound allow list", async () => {
+  for (const url of [
+    "https://api.sosovalue.xyz/openapi/v2/etf/historicalInflowChart",
+    "https://sosovalue.xyz/",
+    "https://api.mercadobitcoin.net/api/v4/tickers?symbols=BTC-BRL",
+    "https://mercadobitcoin.net/",
+    "https://stooq.com/q/l/?s=aapl.us&f=sd2t2ohlcv&h&e=csv",
+    "https://www.stooq.com/",
+  ]) {
+    assert.equal(hostAllowed(new URL(url).hostname), false, url);
+    assert.throws(() => assertOutbound(url), /blocked host/, url);
+    const { calls } = await withMockedFetch(
+      () => new Response("ok", { status: 200 }),
+      () => guardedFetch(url).catch(() => null),
+    );
+    assert.equal(calls.length, 0, "no request leaves for " + url);
+  }
+  for (const host of ["api.fiscaldata.treasury.gov", "pro-api.coinmarketcap.com", "bitcoinops.org", "strategy.com", "bitbo.io"]) {
+    assert.equal(hostAllowed(host), true, host + " stays allowed");
+  }
 });
