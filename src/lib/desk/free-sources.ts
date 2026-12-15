@@ -7,7 +7,10 @@
  * ledger report date, last_updated, regularMarketTime). `stale` is computed from that
  * timestamp, never from the time we fetched it.
  *
- * Display only. Nothing here feeds marks, fills, the stale-price halt or the brakes.
+ * Display only, with one exception: the ETF flow that the signal stance and the melt-up check read.
+ * It is checked by usableEtfFlow (a real number, a sane size, a strict date inside its age limit) on
+ * every path that merges, restores or reads a capital tape, so an old flow can never vote.
+ * Nothing here feeds marks, fills or the stale-price halt.
  */
 import type { BtcHolder, CapitalTape, FreeDataTape, FreeSourceStamp, Headline, Quote } from "./types";
 
@@ -16,6 +19,7 @@ export const FISCAL_DEBT_URL =
 export const FISCAL_DEBT_PAGE = "https://fiscaldata.treasury.gov/datasets/debt-to-the-penny/";
 export const STRATEGY_LEDGER_URL = "https://www.strategy.com/ledger";
 export const OPTECH_FEED_URL = "https://bitcoinops.org/feed.xml";
+export const OPTECH_PAGE = "https://bitcoinops.org/en/newsletters/";
 export const CMC_QUOTES_URL = "https://pro-api.coinmarketcap.com/v2/cryptocurrency/quotes/latest";
 export const CMC_PAGE = "https://coinmarketcap.com/";
 /** Server-side env var holding the CoinMarketCap Basic API key. Never sent to a browser. */
@@ -39,7 +43,13 @@ export const MAX_AGE_MS = {
   strategy: 21 * DAY,
   cmc: 15 * 60_000,
   quote: 4 * DAY,
+  optech: 10 * DAY,
+  /** A US ETF session flow, dated by its own etfFlowAsOf. Covers a long weekend, no more. */
+  etfFlow: 4 * DAY,
 } as const;
+
+/** No real one-session ETF flow comes near this size ($50B); anything bigger is a bad reading. */
+export const ETF_FLOW_MAX_ABS = 5e10;
 
 export type TreasuryDebt = {
   totalUsd: number;
@@ -99,8 +109,22 @@ export function isoDayOf(raw: string): string | null {
   return null;
 }
 
+/**
+ * Strict source dates: "YYYY-MM-DD" (read as UTC midnight), or a full time that names its zone
+ * ("Z" or "+hh:mm"). An impossible day (02-31), an out-of-range time or a time with no zone is NaN,
+ * so it reads as stale instead of being rolled forward or read in the server's own zone.
+ */
 function dayMs(iso: string): number {
-  const t = Date.parse(iso.length === 10 ? `${iso}T00:00:00Z` : iso);
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(Z|[+-](\d{2}):(\d{2})))?$/.exec(iso);
+  if (!m) return NaN;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) return NaN;
+  if (m[4] !== undefined) {
+    if (Number(m[4]) > 23 || Number(m[5]) > 59 || Number(m[6] ?? 0) > 59) return NaN;
+    if (m[8] !== undefined && (Number(m[8]) > 23 || Number(m[9]) > 59)) return NaN;
+  }
+  const t = Date.parse(m[4] === undefined ? iso + "T00:00:00Z" : iso);
   return Number.isFinite(t) ? t : NaN;
 }
 
@@ -330,13 +354,38 @@ export function yahooFallbackSymbols(missing: readonly string[]): string[] {
   return missing.slice(0, YAHOO_FALLBACK_MAX);
 }
 
+/** The date a capital tape's ETF flow belongs to. Tapes saved before etfFlowAsOf existed used asOf. */
+function etfFlowDate(c: CapitalTape): string | null {
+  return c.etfFlowAsOf !== undefined ? c.etfFlowAsOf : (c.asOf ?? null);
+}
+
+/**
+ * The ETF flow a stance or brake may read: a finite number no bigger than ETF_FLOW_MAX_ABS, with its
+ * own strict date inside MAX_AGE_MS.etfFlow. Anything else is null, which every reader treats as no vote.
+ * A real zero is a reading and stays zero.
+ */
+export function usableEtfFlow(c: CapitalTape | null | undefined, now = Date.now()): number | null {
+  const f = c?.etfFlow;
+  if (!c || typeof f !== "number" || !Number.isFinite(f) || Math.abs(f) > ETF_FLOW_MAX_ABS) return null;
+  return isStale(etfFlowDate(c), now, MAX_AGE_MS.etfFlow) ? null : f;
+}
+
+/** The same tape with an unusable ETF flow (and its date) set to null. Returns the same object when nothing changes. */
+export function vetCapital(c: CapitalTape, now = Date.now()): CapitalTape {
+  const flow = usableEtfFlow(c, now);
+  const date = flow == null ? null : etfFlowDate(c);
+  return c.etfFlow === flow && c.etfFlowAsOf === date ? c : { ...c, etfFlow: flow, etfFlowAsOf: date };
+}
+
 /**
  * Merge a capital pull over the last good one, one section at a time. A section the new pull
  * has no data for (no DAT rows, no ETF rows, a bar without a value) keeps its saved value, and a
  * section the pull does have replaces the saved one. So one exchange bar can never wipe saved holdings.
+ * The ETF flow comes from whichever side has one, with that side's own date, and the result always goes
+ * through vetCapital, so an old, undated, huge or non-numeric flow is null even when both sides carry it.
  */
-export function mergeCapital(prev: CapitalTape | undefined | null, next: CapitalTape): CapitalTape {
-  if (!prev) return next;
+export function mergeCapital(prev: CapitalTape | undefined | null, next: CapitalTape, now = Date.now()): CapitalTape {
+  if (!prev) return vetCapital(next, now);
   const saved = new Map(prev.bars.map((b) => [b.id, b]));
   const inNext = new Set(next.bars.map((b) => b.id));
   const bars = [
@@ -346,14 +395,19 @@ export function mergeCapital(prev: CapitalTape | undefined | null, next: Capital
     }),
     ...prev.bars.filter((b) => !inNext.has(b.id)),
   ];
-  return {
-    asOf: next.asOf ?? prev.asOf,
-    source: next.source,
-    bars,
-    dats: next.dats.length ? next.dats : prev.dats,
-    etfs: next.etfs.length ? next.etfs : prev.etfs,
-    etfFlow: next.etfFlow ?? prev.etfFlow,
-  };
+  const fromNext = next.etfFlow != null;
+  return vetCapital(
+    {
+      asOf: next.asOf ?? prev.asOf,
+      source: next.source,
+      bars,
+      dats: next.dats.length ? next.dats : prev.dats,
+      etfs: next.etfs.length ? next.etfs : prev.etfs,
+      etfFlow: fromNext ? next.etfFlow : prev.etfFlow,
+      etfFlowAsOf: fromNext ? etfFlowDate(next) : etfFlowDate(prev),
+    },
+    now,
+  );
 }
 
 /** Change key for the free-source readings, so the client passes on updates that touch only these. */

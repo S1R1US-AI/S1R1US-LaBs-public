@@ -196,6 +196,14 @@ export function isDeskPollLive() {
   return !pollPaused;
 }
 
+/** Calls fn with every tape the client passes on. Returns the function that stops it. */
+export function subscribeDeskTape(fn: (s: DeskSnapshot | null) => void): () => void {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+
 export function useDeskTape() {
   const [snap, setSnap] = useState<DeskSnapshot | null>(() => peekDeskTape());
   const [err, setErr] = useState<string | null>(null);
@@ -206,7 +214,7 @@ export function useDeskTape() {
   const [live, setLiveState] = useState(true);
 
   useEffect(() => {
-    listeners.add(setSnap);
+    const stopTape = subscribeDeskTape(setSnap);
     liveListeners.add(setLiveState);
     const had = peekDeskTape();
     const stop = window.setTimeout(() => setLoading(false), 5_000);
@@ -229,7 +237,7 @@ export function useDeskTape() {
       void Promise.resolve().then(() => setLoading(false));
     }
     return () => {
-      listeners.delete(setSnap);
+      stopTape();
       liveListeners.delete(setLiveState);
     };
   }, []);

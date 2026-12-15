@@ -27,9 +27,12 @@ registerHooks!({
 const { scoreFeeds } = await import("./feed-audit.ts");
 const { DATA_FEEDS } = await import("./policy.ts");
 const { PROXY_QUOTES } = await import("./proxy-book.ts");
-const { deskInternals } = await import("./sources.ts");
+const { deskInternals, loadSnapshot } = await import("./sources.ts");
 const { sameTape } = await import("./tape-compare.ts");
-const { YAHOO_FALLBACK_MAX, CMC_CACHE_MS, CMC_KEY_ENV, CMC_HEADER } = await import("./free-sources.ts");
+const { YAHOO_FALLBACK_MAX, CMC_CACHE_MS, CMC_KEY_ENV, CMC_HEADER, STRATEGY_LEDGER_URL } = await import("./free-sources.ts");
+const { heliosCall, runBots } = await import("./signal.ts");
+const { knobsFromSnap, overlayLive, readStructure } = await import("./lab.ts");
+const { writeLastGood, setTapeFrozen } = await import("./tape-persist.ts");
 
 const stamp = (id: FreeSourceStamp["id"], over: Partial<FreeSourceStamp> = {}): FreeSourceStamp => ({
   id, source: "s", sourceUrl: "u", asOf: "2026-11-20T21:10:00.000Z", ok: true, stale: false, note: "", ...over,
@@ -84,7 +87,7 @@ test("feed check row for CoinMarketCap: no key is optional, a real outage or sta
 // the handler below, and the clock is set by the test. Nothing reaches the internet.
 type Call = { url: string; headers: Record<string, string> };
 const calls: Call[] = [];
-let answer: (url: string) => Response = () => new Response("", { status: 404 });
+let answer: (url: string) => Response | Promise<Response> = () => new Response("", { status: 404 });
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   const url = String(input);
@@ -256,6 +259,7 @@ const SAVED_CAPITAL: CapitalTape = {
   dats: [{ name: "Saved DAT", ticker: "SDAT", btc: 100, usd: 9e9 }],
   etfs: [{ name: "Saved ETF", ticker: "SETF", btc: 200, usd: 1.8e10 }],
   etfFlow: null,
+  etfFlowAsOf: null,
 };
 const PARTIAL_CAPITAL: CapitalTape = {
   asOf: null,
@@ -268,6 +272,7 @@ const PARTIAL_CAPITAL: CapitalTape = {
   dats: [],
   etfs: [],
   etfFlow: null,
+  etfFlowAsOf: null,
 };
 function expectHoldingsKept(cap: CapitalTape) {
   assert.deepEqual(cap.dats, SAVED_CAPITAL.dats, "saved DAT holdings stay");
@@ -326,4 +331,305 @@ test("a poll that changes only the free-source readings is passed on to the page
   assert.equal(sameTape(a, withFree(free({ cmc: [{ ...QUOTE, price: QUOTE.price + 1 }] }))), false, "CoinMarketCap quote only");
   assert.equal(sameTape(a, withFree(free({ cmcBtcGapPct: 0.4 }))), false, "gap only");
   assert.equal(sameTape(a, withFree(free({ stamps: [stamp({ stale: true })] }))), false, "source health only");
+});
+
+
+// A minimal Bitcoin Optech Atom feed, newest entry first.
+const OPTECH_FEED = String.raw`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Bitcoin Optech</title>
+<entry><title>Bitcoin Optech Newsletter #432</title><link href="https://bitcoinops.org/en/newsletters/2026/11/20/" rel="alternate"/><published>2026-11-20T00:00:00+00:00</published></entry></feed>`;
+const OPTECH_HOST = "bitcoinops.org";
+
+test("a failed Optech refresh is reported as a failure, even after the headlines list served its saved entry", async () => {
+  const keep = process.env[CMC_KEY_ENV];
+  try {
+    fresh();
+    delete process.env[CMC_KEY_ENV];
+    clockAt("2026-11-20T21:15:00.000Z");
+    let up = true;
+    answer = (url) => {
+      if (new URL(url).hostname !== OPTECH_HOST) return new Response("", { status: 503 });
+      return up ? new Response(OPTECH_FEED, { status: 200 }) : new Response("", { status: 503 });
+    };
+    const opt = (fd: FreeDataTape) => fd.stamps.find((s) => s.id === "optech")!;
+    const first = await deskInternals.freeDataTape(85000, undefined);
+    assert.deepEqual([opt(first).ok, opt(first).stale, opt(first).asOf], [true, false, "2026-11-20T00:00:00+00:00"]);
+
+    // Past the 30 minute cache the feed starts failing. The headlines list asks first and keeps its saved entry.
+    up = false;
+    mock.timers.tick(31 * 60_000);
+    const heads = await deskInternals.headlines();
+    assert.ok(heads.some((h) => h.source === "Bitcoin Optech"), "the list keeps showing the last good Optech entry");
+    const down = await deskInternals.freeDataTape(85000, first);
+    assert.deepEqual([opt(down).ok, opt(down).stale], [false, true], "the failed refresh is not shown as healthy");
+    assert.match(opt(down).note, /503/);
+    assert.equal(opt(down).asOf, first.stamps.find((s) => s.id === "optech")!.asOf, "the last known date is kept");
+
+    // The failed refresh kept the saved entry, so the list can still show it.
+    const headsAfter = await deskInternals.headlines();
+    assert.ok(headsAfter.some((h) => h.source === "Bitcoin Optech"), "a failed health check does not wipe the saved entry");
+
+    // The same through the whole fill pass: the saved Optech headline on the core tape does not count as healthy.
+    const core: DeskSnapshot = { ...deskInternals.skeletonSnapshot(), headlines: heads, freeData: down };
+    deskInternals.setSnapshot(core);
+    await deskInternals.assembleFill(Date.now(), core);
+    const built = deskInternals.liveSnapshot()!;
+    assert.ok(built.headlines.some((h) => h.source === "Bitcoin Optech"));
+    assert.equal(opt(built.freeData!).ok, false, "the built tape reports the Optech failure");
+
+    up = true;
+    const back = await deskInternals.freeDataTape(85000, down);
+    assert.deepEqual([opt(back).ok, opt(back).stale, opt(back).note], [true, false, ""], "healthy again once the feed answers");
+  } finally {
+    mock.timers.reset();
+    if (keep !== undefined) process.env[CMC_KEY_ENV] = keep;
+  }
+});
+
+test("a host marked down never answers a fresh reading with its saved text", async () => {
+  const keep = process.env[CMC_KEY_ENV];
+  try {
+    fresh();
+    delete process.env[CMC_KEY_ENV];
+    clockAt("2026-11-20T21:15:00.000Z");
+    let status = 200;
+    answer = (url) => {
+      if (new URL(url).hostname !== "api.fiscaldata.treasury.gov") return new Response("", { status: 503 });
+      return status === 200 ? json(DEBT_REPLY) : new Response("", { status });
+    };
+    const fiscal = (fd: FreeDataTape) => fd.stamps.find((s) => s.id === "fiscal")!;
+    const first = await deskInternals.freeDataTape(85000, undefined);
+    assert.equal(fiscal(first).ok, true);
+    mock.timers.tick(31 * 60_000);
+    status = 429; // a rate limit marks the host down for a while
+    const down = await deskInternals.freeDataTape(85000, first);
+    assert.deepEqual([fiscal(down).ok, fiscal(down).stale], [false, true]);
+    assert.match(fiscal(down).note, /429/);
+    const asked = callsTo("api.fiscaldata.treasury.gov").length;
+    const again = await deskInternals.freeDataTape(85000, down);
+    assert.deepEqual([fiscal(again).ok, fiscal(again).stale], [false, true], "the saved text is not passed off as a fresh reading");
+    assert.match(fiscal(again).note, /dead host/);
+    assert.equal(callsTo("api.fiscaldata.treasury.gov").length, asked, "no request goes out while the host is marked down");
+    assert.deepEqual(again.debt, first.debt, "the last good debt is still kept for display");
+  } finally {
+    mock.timers.reset();
+    if (keep !== undefined) process.env[CMC_KEY_ENV] = keep;
+  }
+});
+
+test("while a fresh refresh runs, a second fresh caller waits for it instead of getting the old reply", async () => {
+  const keep = process.env[CMC_KEY_ENV];
+  try {
+    fresh();
+    clockAt("2026-11-20T21:00:00.000Z");
+    process.env[CMC_KEY_ENV] = "test-key-123";
+    let price = 100;
+    let gate: Promise<void> | null = null;
+    answer = async (url) => {
+      if (new URL(url).hostname !== CMC_URL_HOST) return new Response("", { status: 404 });
+      if (gate) await gate;
+      return json(cmcBody(price, "2026-11-20T21:00:00.000Z"));
+    };
+    assert.equal((await deskInternals.cmcQuotes()).rows[0]!.price, 100);
+    mock.timers.tick(CMC_CACHE_MS + 1000);
+    price = 200;
+    let open: () => void = () => undefined;
+    gate = new Promise<void>((r) => {
+      open = r;
+    });
+    const a = deskInternals.cmcQuotes();
+    const b = deskInternals.cmcQuotes();
+    let early: number | null = null;
+    void b.then((r) => {
+      early = r.rows[0]!.price;
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(early, null, "the second caller did not get the old reply while the refresh was running");
+    open();
+    assert.deepEqual([(await a).rows[0]!.price, (await b).rows[0]!.price], [200, 200]);
+    assert.equal(callsTo(CMC_URL_HOST).length, 2, "both callers shared one request");
+  } finally {
+    mock.timers.reset();
+    if (keep === undefined) delete process.env[CMC_KEY_ENV];
+    else process.env[CMC_KEY_ENV] = keep;
+  }
+});
+
+test("the desk build adds the Strategy ledger row when the holders list has no Strategy row", async () => {
+  const keep = process.env[CMC_KEY_ENV];
+  try {
+    fresh();
+    delete process.env[CMC_KEY_ENV];
+    clockAt("2026-11-20T21:15:00.000Z");
+    answer = (url) => {
+      const host = new URL(url).hostname;
+      if (host === "www.strategy.com" || host === "strategy.com") return new Response(LEDGER_PAGE, { status: 200 });
+      return new Response("", { status: 503 });
+    };
+    const base = deskInternals.skeletonSnapshot();
+    const fund = { rank: 1, name: "Big Fund", btc: 900_000, usd: null, sharePct: null, country: "US", held: "ETF", url: "https://example.com/fund" };
+    const core: DeskSnapshot = { ...base, holders: { ...base.holders, holders: [fund] } };
+    deskInternals.setSnapshot(core);
+    await deskInternals.assembleFill(Date.now(), core);
+    const built = deskInternals.liveSnapshot()!;
+    assert.equal(built.freeData?.strategyLedger?.btc, 850849);
+    const row = built.holders.holders.find((h) => h.url === STRATEGY_LEDGER_URL);
+    assert.ok(row, "the built holders list carries the ledger row");
+    assert.deepEqual([row.name, row.btc], ["Strategy", 850849]);
+    assert.deepEqual(
+      built.holders.holders.map((h) => [h.rank, h.name]),
+      built.holders.holders.map((h, i) => [i + 1, h.name]),
+      "the list is ranked again after the row is added",
+    );
+  } finally {
+    mock.timers.reset();
+    if (keep !== undefined) process.env[CMC_KEY_ENV] = keep;
+  }
+});
+
+test("a Yahoo chart reply with an endless previous close gives no change, not a broken number", async () => {
+  fresh();
+  const cnbcSyms: string[] = PROXY_QUOTES.slice(0, 3);
+  answer = (url) => {
+    const u = new URL(url);
+    if (u.hostname === "quote.cnbc.com") {
+      return json({ FormattedQuoteResult: { FormattedQuote: cnbcSyms.map((s) => ({ symbol: s, name: s, last: "10", change_pct: "1" })) } });
+    }
+    // 1e999 is valid JSON text that reads as Infinity.
+    if (u.hostname === "query2.finance.yahoo.com") {
+      return new Response('{"chart":{"result":[{"meta":{"regularMarketPrice":50},"indicators":{"quote":[{"close":[1e999,50]}]}}]}}', { status: 200 });
+    }
+    return new Response("", { status: 404 });
+  };
+  const fill = (await deskInternals.quotes()).filter((q) => q.source === "Yahoo chart");
+  assert.equal(fill.length, YAHOO_FALLBACK_MAX);
+  for (const q of fill) {
+    assert.equal(q.last, 50);
+    assert.equal(q.changePct, null, q.symbol + " has no change rather than NaN");
+  }
+});
+
+test("an old ETF flow never reaches the stance, the melt-up check or the lab, on any path", async () => {
+  try {
+    fresh();
+    clockAt("2026-11-20T21:15:00.000Z");
+    const rej = { status: "rejected", reason: new Error("deferred") } as const;
+    const pull = { status: "fulfilled", value: PARTIAL_CAPITAL } as const;
+    // A tape whose flow is dated flowDate (and whose general date is something else), as a saved or cached one would be.
+    const tapeWith = (flowDate: string | null, flow = 5e8): CapitalTape => ({ ...SAVED_CAPITAL, asOf: "2026-11-20", etfFlow: flow, etfFlowAsOf: flowDate });
+    const snapWith = (flowDate: string | null, flow = 5e8): DeskSnapshot => ({ ...deskInternals.skeletonSnapshot(), capital: tapeWith(flowDate, flow) });
+    const stitched = (s: DeskSnapshot, lane: typeof pull | typeof rej) => deskInternals.stitchCore(Date.now(), [], rej, rej, rej, rej, rej, rej, lane, rej, s);
+    const meltCheck = (s: DeskSnapshot) => heliosCall(s, runBots(s), 100_000).checks.find((c) => c.label === "ETF session not a melt-up")!.pass;
+    const earnings = (s: DeskSnapshot) => runBots(s).find((b) => b.id === "earnings")!;
+    const readsNoFlow = (s: DeskSnapshot, why: string) => {
+      assert.equal(s.capital.etfFlow, null, why + ": no flow kept");
+      assert.equal(s.capital.etfFlowAsOf, null, why + ": no flow date kept");
+      assert.equal(meltCheck(s), true, why + ": no melt-up read");
+      assert.equal(earnings(s).stance, "HOLD", why + ": no vote");
+      assert.match(earnings(s).summary, /ETF flow missing/);
+    };
+    const OLD_DATES = ["2026-11-10", null, "not a date", "2026-12-25", "2026-02-31", "2026-11-19T12:00:00"];
+
+    // A recent flow is a real reading: kept with its own date, and a big inflow trips the melt-up check.
+    const recent = stitched(snapWith("2026-11-19"), pull);
+    assert.deepEqual([recent.capital.etfFlow, recent.capital.etfFlowAsOf], [5e8, "2026-11-19"]);
+    assert.equal(meltCheck(recent), false);
+    assert.equal(earnings(recent).stance, "WAIT");
+
+    for (const d of OLD_DATES) {
+      // The core build with a capital pull that has no flow.
+      readsNoFlow(stitched(snapWith(d), pull), "pull without a flow, dated " + d);
+      // The core build when the capital lane is rejected: the saved tape comes back as both sides of the merge.
+      readsNoFlow(stitched(snapWith(d), rej), "capital lane rejected, dated " + d);
+      // The early build and the empty-start build over a cached snapshot.
+      deskInternals.setSnapshot(snapWith(d));
+      readsNoFlow(deskInternals.skeletonSnapshot(), "build over a cached snapshot, dated " + d);
+    }
+    assert.equal(stitched(snapWith("2026-11-19"), rej).capital.etfFlow, 5e8, "a recent flow survives a rejected lane");
+    deskInternals.setSnapshot(snapWith("2026-11-19"));
+    assert.equal(deskInternals.skeletonSnapshot().capital.etfFlow, 5e8, "and a build over a cached snapshot");
+
+    // Bad numbers never survive, with a good date.
+    for (const bad of [Number.NaN, Infinity, 1e18, -1e18]) {
+      readsNoFlow(stitched(snapWith("2026-11-19", bad), rej), "flow " + bad);
+    }
+
+    // The restored last-good snapshot skips the merge, so it is checked on the way in.
+    // flowDate undefined means a tape saved before the flow had its own date: it carries only the general date.
+    const saved = (flowDate: string | null | undefined, generalDate = "2026-11-20"): DeskSnapshot => {
+      const s = snapWith(flowDate ?? null);
+      const base = { ...s, btc: { ...s.btc, price: 90_000 }, capital: { ...s.capital, asOf: generalDate } };
+      if (flowDate === undefined) delete (base.capital as Partial<CapitalTape>).etfFlowAsOf;
+      return base;
+    };
+    writeLastGood(saved(undefined, "2026-11-01"));
+    deskInternals.reset();
+    deskInternals.hydrateLastGood();
+    readsNoFlow(deskInternals.liveSnapshot()!, "restored older-format tape dated 2026-11-01");
+    for (const d of OLD_DATES) {
+      writeLastGood(saved(d));
+      deskInternals.reset();
+      deskInternals.hydrateLastGood();
+      const back = deskInternals.liveSnapshot();
+      assert.ok(back, "the saved snapshot came back");
+      readsNoFlow(back, "restored last-good, dated " + d);
+    }
+    // A saved tape from before the flow had its own date reads the general date, which here is 2026-11-20: fresh.
+    writeLastGood(saved(undefined));
+    deskInternals.reset();
+    deskInternals.hydrateLastGood();
+    assert.equal(deskInternals.liveSnapshot()!.capital.etfFlow, 5e8, "an older saved tape with a recent date keeps its flow");
+    writeLastGood(saved("2026-11-19"));
+    deskInternals.reset();
+    deskInternals.hydrateLastGood();
+    assert.equal(deskInternals.liveSnapshot()!.capital.etfFlow, 5e8, "a recent saved flow comes back");
+
+    // Even a snapshot handed straight to the stance and the lab, with no merge at all, reads no old flow.
+    deskInternals.reset();
+    const raw = snapWith("2026-11-01", 9e8);
+    assert.equal(meltCheck(raw), true);
+    assert.equal(earnings(raw).stance, "HOLD");
+    assert.equal(knobsFromSnap(raw).etfFlowM, 0, "the lab starts from no flow");
+    assert.equal(knobsFromSnap(snapWith("2026-11-19")).etfFlowM, 500);
+    assert.equal(readStructure(raw).rows.find((r) => r.id === "etf")!.value, "—");
+    assert.ok(!readStructure(raw).tags.some((t) => t.id === "etf"));
+    // The lab's own what-if flow is a choice, not a reading: it still works over an old tape.
+    const what = overlayLive(raw, { ...knobsFromSnap(raw), etfFlowM: 800, rsi: 60 });
+    assert.equal(what.capital.etfFlow, 8e8);
+    assert.ok(readStructure(what).tags.some((t) => t.id === "etf"), "the what-if melt-up shows");
+
+    // What-if with no usable knob value falls back to the live reading, which is checked too.
+    const noKnob = { ...knobsFromSnap(raw), etfFlowM: Number.NaN };
+    assert.equal(overlayLive(raw, noKnob).capital.etfFlow, null);
+    assert.equal(overlayLive(snapWith("2026-11-19"), noKnob).capital.etfFlow, 5e8);
+
+    // The feed check row reads the same checked flow.
+    const capRow = (s: DeskSnapshot) => scoreFeeds({ ...s, errors: [] }).rows.find((r) => r.id === "capital")!;
+    assert.equal(capRow(raw).detail, "ETF flow n/a");
+    assert.equal(capRow(snapWith("2026-11-19")).detail, "ETF flow 500000000");
+
+    // A paused desk serves the restored snapshot as it is, so that is checked too.
+    try {
+      setTapeFrozen(true);
+      for (const [d, want] of [["2026-11-10", null], ["2026-11-19", 5e8]] as const) {
+        writeLastGood(saved(d));
+        deskInternals.reset();
+        assert.equal((await loadSnapshot(false)).capital.etfFlow, want, "paused desk, flow dated " + d);
+      }
+    } finally {
+      setTapeFrozen(false);
+    }
+
+    // The fill pass merges the same way.
+    answer = () => new Response("", { status: 503 });
+    const old = snapWith("2026-11-10");
+    deskInternals.setSnapshot(old);
+    await deskInternals.assembleFill(Date.now(), old);
+    assert.equal(deskInternals.liveSnapshot()!.capital.etfFlow, null, "the fill pass drops it too");
+    const kept = snapWith("2026-11-19");
+    deskInternals.setSnapshot(kept);
+    await deskInternals.assembleFill(Date.now(), kept);
+    assert.equal(deskInternals.liveSnapshot()!.capital.etfFlow, 5e8, "and keeps a recent one");
+  } finally {
+    mock.timers.reset();
+  }
 });

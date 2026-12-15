@@ -112,6 +112,8 @@ export type CapitalTape = {
   dats: DatHolding[];
   etfs: DatHolding[];
   etfFlow: number | null;
+  /** The day the ETF flow is for. Kept apart from asOf so a refresh of one cannot keep the other alive. */
+  etfFlowAsOf: string | null;
 };
 
 export type PoolStatus = "holding" | "law" | "bill" | "pipe" | "watch";

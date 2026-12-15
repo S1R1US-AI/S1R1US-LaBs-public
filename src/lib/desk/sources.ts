@@ -22,6 +22,7 @@ import {
   FISCAL_DEBT_URL,
   MAX_AGE_MS,
   OPTECH_FEED_URL,
+  OPTECH_PAGE,
   STRATEGY_LEDGER_URL,
   gapPct,
   parseAtom,
@@ -33,6 +34,7 @@ import {
   withStrategyBackup,
   yahooFallbackSymbols,
   mergeCapital,
+  vetCapital,
 } from "./free-sources";
 import type { FreeDataTape, FreeSourceStamp } from "./types";
 import type { AsiaTape, AsiaVenue, BtcHolder, Candle, CapitalTape, DatHolding, DeskSnapshot, EmRegion, EmTape, EmVenue, Filing, Flow, GoldBtcTape, HashRegion, Headline, HoldersTape, LeverageVenue, MacroTape, MetalHolding, Quote, RateSeries, StableYield, StrategyProduct, StrategyTape, WhalePrint } from "./types";
@@ -45,7 +47,8 @@ const TEXT_TTL_MS = 40_000;
 const SNAP_FRESH_MS = DESK_POLL_MS;
 const CORE_MS = 1_800;
 const MAX_INFLIGHT = 12;
-const textCache = new Map<string, { at: number; ttl: number; value?: string; pending?: Promise<string> }>();
+/** at: when the entry was last set (paces retries). fetchedAt: when its text actually came in. */
+const textCache = new Map<string, { at: number; ttl: number; value?: string; fetchedAt?: number; pending?: Promise<string> }>();
 let snapCache: { at: number; pendingAt?: number; value?: DeskSnapshot; pending?: Promise<DeskSnapshot> } | null = null;
 let inflight = 0;
 const waitQ: Array<() => void> = [];
@@ -180,8 +183,10 @@ async function readCapped(res: Response, max: number): Promise<string> {
 }
 
 /**
- * `fresh` is for readings that report their own source health: it never answers an expired entry
- * with the old text, and a failed refresh rejects (the old entry keeps its real age).
+ * `fresh` is for readings that report their own source health. A fresh caller goes by the time the
+ * text itself came in, never by when the entry was last touched: it never gets text older than the
+ * cache time, and a failed refresh rejects. Other callers keep getting the last good text.
+ * A failed refresh keeps the old text with its real fetch time, so it never looks new.
  */
 async function getText(url: string, ms = 2500, extra: HeadersInit = {}, fresh = false): Promise<string> {
   pruneTextCache();
@@ -194,18 +199,17 @@ async function getText(url: string, ms = 2500, extra: HeadersInit = {}, fresh = 
   const ttl = ttlFor(url);
   const key = url;
   const hit = textCache.get(key);
-  const age = hit ? Date.now() - hit.at : Infinity;
+  const now = Date.now();
+  const age = !hit ? Infinity : fresh ? (hit.fetchedAt != null ? now - hit.fetchedAt : Infinity) : now - hit.at;
   if (hit?.value && age < ttl) return hit.value;
-  if (hit?.pending) {
-    return Promise.race([
-      hit.pending,
-      sleepMs(ms).then(() => {
-        const cur = textCache.get(key);
-        if (cur?.value && !fresh) return cur.value;
-        throw new Error(`timeout ${hostOf(url)}`);
-      }),
-    ]);
-  }
+  // On a failure or a slow reply, only a caller that is not fresh may fall back to the saved text.
+  const fallback = (e: unknown): string => {
+    const cur = textCache.get(key);
+    if (cur?.value && !fresh) return cur.value;
+    throw e;
+  };
+  const timeout = () => sleepMs(ms).then(() => fallback(new Error(`timeout ${hostOf(url)}`)));
+  if (hit?.pending) return Promise.race([hit.pending.catch(fallback), timeout()]);
   const pending = (async () => {
     let held = false;
     try {
@@ -233,7 +237,8 @@ async function getText(url: string, ms = 2500, extra: HeadersInit = {}, fresh = 
         ]);
         cycleStats.ok += 1;
         cycleStats.bytes += text.length;
-        textCache.set(key, { at: Date.now(), ttl, value: text });
+        const at = Date.now();
+        textCache.set(key, { at, ttl, value: text, fetchedAt: at });
         return text;
       } finally {
         clearTimeout(t);
@@ -245,30 +250,19 @@ async function getText(url: string, ms = 2500, extra: HeadersInit = {}, fresh = 
       if (/timeout|abort|dead|403|401|429|451/i.test(msg) && !/slot timeout/i.test(msg)) {
         markDead(url, /stlouisfed|fred|yahoo|llama|mempool\.space|bybit|hyperliquid|binance/.test(url) ? 180_000 : 90_000);
       }
-      if (fresh) {
-        if (hit?.value) textCache.set(key, hit);
-        else textCache.delete(key);
-        throw e;
-      }
-      const prev = textCache.get(key);
-      if (prev?.value) return prev.value;
-      textCache.delete(key);
+      // Keep the old text (with its real fetch time) for callers that may use it; it is not retried until the cache time passes.
+      if (hit?.value) textCache.set(key, { at: Date.now(), ttl, value: hit.value, fetchedAt: hit.fetchedAt });
+      else textCache.delete(key);
       throw e;
     } finally {
       if (held) releaseSlot();
     }
   })();
   void pending.catch(() => undefined);
-  textCache.set(key, { at: fresh && hit ? hit.at : Date.now(), ttl, value: hit?.value, pending });
+  // While the refresh runs, the old text keeps its real fetch time, so a fresh caller waits for the refresh.
+  textCache.set(key, { at: now, ttl, value: hit?.value, fetchedAt: hit?.fetchedAt, pending });
   if (hit?.value && !fresh) return hit.value;
-  return Promise.race([
-    pending,
-    sleepMs(ms).then(() => {
-      const cur = textCache.get(key);
-      if (cur?.value && !fresh) return cur.value;
-      throw new Error(`timeout ${hostOf(url)}`);
-    }),
-  ]);
+  return Promise.race([pending.catch(fallback), timeout()]);
 }
 
 async function getJson<T>(url: string, ms = 2500, extra: HeadersInit = {}, fresh = false): Promise<T> {
@@ -1520,6 +1514,7 @@ async function capitalTape(): Promise<CapitalTape> {
     dats,
     etfs,
     etfFlow: null,
+    etfFlowAsOf: null,
   };
 }
 
@@ -2532,11 +2527,18 @@ function skeletonSnapshot(): DeskSnapshot {
   );
 }
 
+/** A saved snapshot never hands an unusable ETF flow on: it goes through the same check as a merge. */
+function vetSnap(snap: DeskSnapshot): DeskSnapshot {
+  if (!snap.capital) return snap;
+  const capital = vetCapital(snap.capital);
+  return capital === snap.capital ? snap : { ...snap, capital };
+}
+
 function hydrateLastGood() {
   if (snapCache?.value) return;
   const g = readLastGood();
   if (!g?.snap) return;
-  snapCache = { at: g.at, value: g.snap };
+  snapCache = { at: g.at, value: vetSnap(g.snap) };
 }
 
 export function getLiveSnapshot() {
@@ -2625,6 +2627,7 @@ async function etfFlowOnly(): Promise<CapitalTape> {
     dats: prev?.dats ?? [],
     etfs: prev?.etfs ?? [],
     etfFlow: null,
+    etfFlowAsOf: null,
   };
 }
 
@@ -2765,6 +2768,7 @@ function stitchCore(
     dats: [],
     etfs: [],
     etfFlow: null,
+    etfFlowAsOf: null,
   });
   const asia = toAsia(settled("asia", errors, aR, EMPTY_ASIA_RAW), tape.btc.price);
   const snapshot: DeskSnapshot = {
@@ -2878,16 +2882,21 @@ function failNote(r: PromiseSettledResult<unknown>): string {
   return msg.replace(/[^\w .:/-]/g, "").slice(0, 60);
 }
 
-/** Free sources (Treasury debt, Strategy ledger, CoinMarketCap). Fail soft, keep last good. */
+/** Free sources (Treasury debt, Strategy ledger, CoinMarketCap, Optech health). Fail soft, keep last good. */
 async function freeDataTape(btcPrice: number | null, prev: FreeDataTape | undefined): Promise<FreeDataTape> {
-  const [debtR, ledR, cmcR] = await Promise.allSettled([
+  const [debtR, ledR, cmcR, optR] = await Promise.allSettled([
     // fresh: a failed refresh must reach the health stamp, not come back as the old reading.
     getJson<unknown>(FISCAL_DEBT_URL, 2500, {}, true).then(parseTreasuryDebt),
     // Strategy's edge rejects the .local contact in the shared UA; same honest product name, no contact.
     getText(STRATEGY_LEDGER_URL, 2500, { Accept: "text/html", "User-Agent": "S1R1US-Lab/1.0 (bitcoin accumulator research)" }, true).then(parseStrategyLedger),
     cmcQuotes(),
+    // fresh, like the Treasury call: the headlines list keeps showing the last good Optech entries,
+    // but a failed refresh must reach the health stamp.
+    getText(OPTECH_FEED_URL, 2200, {}, true).then((xml) => parseAtom(xml, "Bitcoin Optech", decode, 1)),
   ]);
   const now = Date.now();
+  const optNewest = optR.status === "fulfilled" ? optR.value[0]?.published || null : null;
+  const optAsOf = optNewest ?? prev?.stamps.find((x) => x.id === "optech")?.asOf ?? null;
   const debt = (debtR.status === "fulfilled" ? debtR.value : null) ?? prev?.debt ?? null;
   const strategyLedger = (ledR.status === "fulfilled" ? ledR.value : null) ?? prev?.strategyLedger ?? null;
   const cmcGot = cmcR.status === "fulfilled" ? cmcR.value : null;
@@ -2900,14 +2909,10 @@ async function freeDataTape(btcPrice: number | null, prev: FreeDataTape | undefi
       ledR.status === "fulfilled" && ledR.value != null, failNote(ledR)),
     stampOf("cmc", ATTRIBUTION.cmc, CMC_PAGE, cmcBtc?.lastUpdated ?? null, now, MAX_AGE_MS.cmc,
       Boolean(cmcGot?.rows.length) && !cmcGot?.note, cmcGot?.note || failNote(cmcR)),
+    stampOf("optech", ATTRIBUTION.optech, OPTECH_PAGE, optAsOf, now, MAX_AGE_MS.optech,
+      optNewest != null, optR.status === "fulfilled" ? (optNewest ? "" : "no entries") : failNote(optR)),
   ];
   return { debt, strategyLedger, cmc, cmcBtcGapPct: gapPct(cmcBtc?.price, btcPrice), stamps };
-}
-
-/** Optech stamp comes from the headlines list (newest Optech entry date). */
-function optechStamp(heads: Headline[], now: number): FreeSourceStamp {
-  const h = heads.find((x) => x.source === "Bitcoin Optech");
-  return stampOf("optech", ATTRIBUTION.optech, "https://bitcoinops.org/en/newsletters/", h?.published ?? null, now, 10 * 86_400_000, Boolean(h));
 }
 
 async function buildSnapshot(): Promise<DeskSnapshot> {
@@ -3061,10 +3066,7 @@ async function assembleFill(t0: number, core: DeskSnapshot) {
     if (freeV) {
       const now = Date.now();
       next.holders = { ...next.holders, holders: withStrategyBackup(next.holders.holders, freeV.strategyLedger, now) };
-      next.freeData = {
-        ...freeV,
-        stamps: [...freeV.stamps.filter((x) => x.id !== "optech"), optechStamp(next.headlines, now)],
-      };
+      next.freeData = freeV;
     }
     next.feedAudit = scoreFeeds(next);
     snapCache = { at: Date.now(), value: next };
@@ -3085,10 +3087,12 @@ async function assembleFill(t0: number, core: DeskSnapshot) {
 /** Entry points the tests drive with a stubbed network. Nothing else should import this. */
 export const deskInternals = {
   quotes,
+  headlines,
   cmcQuotes,
   freeDataTape,
   stitchCore,
   assembleFill,
+  hydrateLastGood,
   skeletonSnapshot,
   liveSnapshot: () => snapCache?.value,
   setSnapshot(value: DeskSnapshot) {

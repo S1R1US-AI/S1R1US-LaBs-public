@@ -16,6 +16,9 @@ import {
   yahooFallbackSymbols,
   YAHOO_FALLBACK_MAX,
   mergeCapital,
+  usableEtfFlow,
+  vetCapital,
+  ETF_FLOW_MAX_ABS,
   freeDataKey,
   debtStatus,
   debtTile,
@@ -216,6 +219,7 @@ test("Yahoo fallback still runs, bounded, when CNBC leaves out many symbols", ()
 
 test("Capital merge fills each section on its own and never lets partial data erase saved holdings", () => {
   const holding = (name: string) => ({ name, ticker: name, btc: 10, usd: 1e6 });
+  const NOW = Date.parse("2026-11-20T12:00:00Z");
   const saved: CapitalTape = {
     asOf: "2026-11-19",
     source: "saved",
@@ -227,9 +231,10 @@ test("Capital merge fills each section on its own and never lets partial data er
     dats: [holding("D1")],
     etfs: [holding("E1")],
     etfFlow: 7,
+    etfFlowAsOf: "2026-11-19",
   };
-  const empty: CapitalTape = { asOf: null, source: "new", bars: [], dats: [], etfs: [], etfFlow: null };
-  assert.deepEqual(mergeCapital(undefined, empty), empty, "nothing saved: the pull is used as is");
+  const empty: CapitalTape = { asOf: null, source: "new", bars: [], dats: [], etfs: [], etfFlow: null, etfFlowAsOf: null };
+  assert.deepEqual(mergeCapital(undefined, empty, NOW), empty, "nothing saved: the pull is used as is");
   // Only one exchange bar came back (the holdings page failed): holdings and their bars stay.
   const oneBar = mergeCapital(saved, {
     ...empty,
@@ -238,7 +243,7 @@ test("Capital merge fills each section on its own and never lets partial data er
       { id: "dat", name: "DAT", usd: null, note: "Public-company treasuries unavailable" },
       { id: "coinbase", name: "Coinbase", usd: 2e9, note: "new cb" },
     ],
-  });
+  }, NOW);
   assert.deepEqual(oneBar.dats, saved.dats);
   assert.deepEqual(oneBar.etfs, saved.etfs);
   assert.deepEqual(oneBar.bars.map((b) => [b.id, b.usd, b.note]), [
@@ -246,18 +251,94 @@ test("Capital merge fills each section on its own and never lets partial data er
     ["dat", 3e10, "saved dat"],
     ["coinbase", 2e9, "new cb"],
   ]);
-  assert.equal(oneBar.etfFlow, 7);
+  assert.deepEqual([oneBar.etfFlow, oneBar.etfFlowAsOf], [7, "2026-11-19"], "a saved flow inside its age limit is kept with its own date");
+  assert.equal(oneBar.asOf, "2026-11-19");
   assert.equal(oneBar.source, "new");
   // Only the ETF rows came back: ETF section is new, DAT rows and bars stay.
-  const etfOnly = mergeCapital(saved, { ...empty, etfs: [holding("E2")], bars: [{ id: "etf", name: "ETF", usd: 6e10, note: "new etf" }] });
+  const etfOnly = mergeCapital(saved, { ...empty, etfs: [holding("E2")], bars: [{ id: "etf", name: "ETF", usd: 6e10, note: "new etf" }] }, NOW);
   assert.deepEqual(etfOnly.etfs, [holding("E2")]);
   assert.deepEqual(etfOnly.dats, saved.dats);
   assert.deepEqual(etfOnly.bars.map((b) => [b.id, b.usd]), [["etf", 6e10], ["dat", 3e10], ["coinbase", 1e9]]);
-  // A full new pull replaces everything it carries.
-  const full = mergeCapital(saved, { ...empty, dats: [holding("D2")], etfs: [holding("E2")], etfFlow: 0, bars: [{ id: "dat", name: "DAT", usd: 4e10, note: "n" }] });
-  assert.deepEqual([full.dats, full.etfs, full.etfFlow], [[holding("D2")], [holding("E2")], 0]);
+  // A full new pull replaces everything it carries, a real zero flow included.
+  const full = mergeCapital(saved, { ...empty, dats: [holding("D2")], etfs: [holding("E2")], etfFlow: 0, etfFlowAsOf: "2026-11-20", bars: [{ id: "dat", name: "DAT", usd: 4e10, note: "n" }] }, NOW);
+  assert.deepEqual([full.dats, full.etfs, full.etfFlow, full.etfFlowAsOf], [[holding("D2")], [holding("E2")], 0, "2026-11-20"]);
   // Saved bars the new pull does not list at all stay too.
-  assert.deepEqual(mergeCapital(saved, empty).bars, saved.bars);
+  assert.deepEqual(mergeCapital(saved, empty, NOW).bars, saved.bars);
+});
+
+test("ETF flow check: a flow is read only when it is a sane number with a strict date inside four days", () => {
+  const DAY = 86_400_000;
+  const tape = (over: Partial<CapitalTape>): CapitalTape => ({
+    asOf: null, source: "s", bars: [], dats: [], etfs: [], etfFlow: 5e8, etfFlowAsOf: "2026-11-19", ...over,
+  });
+  const day19 = Date.parse("2026-11-19T00:00:00Z");
+  // Age: four days is the last fresh moment, one millisecond later is stale.
+  assert.equal(usableEtfFlow(tape({}), day19 + MAX_AGE_MS.etfFlow), 5e8, "exactly four days old is still read");
+  assert.equal(usableEtfFlow(tape({}), day19 + MAX_AGE_MS.etfFlow + 1), null, "one millisecond past four days is not");
+  assert.equal(usableEtfFlow(tape({}), day19 - DAY), 5e8, "a date up to one day ahead is allowed");
+  assert.equal(usableEtfFlow(tape({}), day19 - DAY - 1), null, "a date more than a day ahead is not trusted");
+  // The flow's own date decides, never the tape's general date.
+  const NOW = day19 + 10 * DAY;
+  assert.equal(usableEtfFlow(tape({ asOf: "2026-11-29" }), NOW), null, "a fresh tape date does not keep an old flow alive");
+  assert.equal(usableEtfFlow(tape({ etfFlowAsOf: "2026-11-29", asOf: null }), NOW), 5e8, "the flow date alone is enough");
+  // A tape saved before the flow had its own date falls back to the tape date.
+  const legacy = { ...tape({ asOf: "2026-11-19" }) } as Partial<CapitalTape>;
+  delete legacy.etfFlowAsOf;
+  assert.equal(usableEtfFlow(legacy as CapitalTape, day19 + DAY), 5e8);
+  assert.equal(usableEtfFlow(legacy as CapitalTape, NOW), null);
+  // Numbers: zero is a reading, bad numbers and huge sizes are not.
+  assert.equal(usableEtfFlow(tape({ etfFlow: 0 }), day19 + DAY), 0, "a real zero stays zero");
+  assert.equal(usableEtfFlow(tape({ etfFlow: -9e8 }), day19 + DAY), -9e8);
+  assert.equal(usableEtfFlow(tape({ etfFlow: ETF_FLOW_MAX_ABS }), day19 + DAY), ETF_FLOW_MAX_ABS, "the size limit itself is allowed");
+  for (const bad of [Number.NaN, Infinity, -Infinity, 1e18, -1e18, ETF_FLOW_MAX_ABS + 1]) {
+    assert.equal(usableEtfFlow(tape({ etfFlow: bad }), day19 + DAY), null, "flow " + bad);
+  }
+  assert.equal(usableEtfFlow(tape({ etfFlow: "5e8" as unknown as number }), day19 + DAY), null, "a text value is not a number");
+  assert.equal(usableEtfFlow(null), null);
+  // Dates: strict day or a time with a zone. Impossible days and zone-less times are refused.
+  const dated = (d: string | null) => usableEtfFlow(tape({ etfFlowAsOf: d }), day19 + DAY);
+  assert.equal(dated("2026-11-19"), 5e8);
+  assert.equal(dated("2026-11-19T12:00:00Z"), 5e8);
+  assert.equal(dated("2026-11-19T12:00:00.500+00:00"), 5e8);
+  for (const bad of [null, "", "soon", "2026-02-31", "2026-13-01", "2026-11-31", "2026-00-10", "2026-11-19T12:00:00", "2026-11-19T12:00", "2026-11-19 12:00:00Z", "2026-11-19T25:00:00Z", "2026-11-19T24:00:00Z", "2026-11-19T12:61:00Z", "2026-11-19T12:00:00+25:00", "11/19/2026", "20261119"]) {
+    assert.equal(dated(bad), null, "date " + bad);
+  }
+  // Rolled forward, 02-31 would be March 3rd and look fresh on March 3rd.
+  assert.equal(isStale("2026-02-31", Date.parse("2026-03-03T12:00:00Z"), DAY), true, "a day that does not exist is not rolled into March");
+  assert.equal(usableEtfFlow(tape({ etfFlowAsOf: "2026-02-31" }), Date.parse("2026-03-03T12:00:00Z")), null);
+  assert.equal(usableEtfFlow(tape({ etfFlowAsOf: "2026-03-03" }), Date.parse("2026-03-03T12:00:00Z")), 5e8, "the real day is fresh");
+  assert.equal(isStale("2026-11-20T12:00:00", Date.parse("2026-11-20T12:30:00Z"), DAY), true, "a time with no zone is not read in the server zone");
+});
+
+test("ETF flow check: the merge nulls an old flow whichever side carries it, and the date follows the flow", () => {
+  const NOW = Date.parse("2026-11-20T12:00:00Z");
+  const old: CapitalTape = { asOf: "2026-11-01", source: "s", bars: [], dats: [], etfs: [], etfFlow: 9e8, etfFlowAsOf: "2026-11-01" };
+  const none: CapitalTape = { asOf: null, source: "n", bars: [], dats: [], etfs: [], etfFlow: null, etfFlowAsOf: null };
+  const a = mergeCapital(old, old, NOW);
+  assert.deepEqual([a.etfFlow, a.etfFlowAsOf], [null, null], "the same old tape on both sides gives no flow");
+  const b = mergeCapital(old, none, NOW);
+  assert.deepEqual([b.etfFlow, b.etfFlowAsOf], [null, null]);
+  assert.deepEqual(vetCapital(old, NOW).etfFlow, null);
+  const first = mergeCapital(undefined, old, NOW);
+  assert.deepEqual([first.etfFlow, first.etfFlowAsOf], [null, null], "the first pull, with nothing saved, is checked too");
+  // A fresh flow supplied by the new pull keeps its own date, not the saved one.
+  const fresh = mergeCapital(old, { ...none, etfFlow: -3e8, etfFlowAsOf: "2026-11-19" }, NOW);
+  assert.deepEqual([fresh.etfFlow, fresh.etfFlowAsOf], [-3e8, "2026-11-19"]);
+  // A new pull with a fresh flow but no date of its own is not trusted.
+  const undated = mergeCapital(old, { ...none, etfFlow: -3e8 }, NOW);
+  assert.deepEqual([undated.etfFlow, undated.etfFlowAsOf], [null, null]);
+  // A refresh that updates only the tape date cannot keep an old flow alive.
+  const dateOnly = mergeCapital(old, { ...none, asOf: "2026-11-20" }, NOW);
+  assert.deepEqual([dateOnly.asOf, dateOnly.etfFlow, dateOnly.etfFlowAsOf], ["2026-11-20", null, null]);
+  // A bad number from the new pull does not fall back to a saved flow.
+  const fresh2: CapitalTape = { ...old, etfFlow: 3e8, etfFlowAsOf: "2026-11-19" };
+  for (const bad of [Number.NaN, Infinity, 1e18]) {
+    const m = mergeCapital(fresh2, { ...none, etfFlow: bad, etfFlowAsOf: "2026-11-20" }, NOW);
+    assert.deepEqual([m.etfFlow, m.etfFlowAsOf], [null, null], "pulled flow " + bad);
+  }
+  // Nothing to change: the same tape comes back as is.
+  const ok: CapitalTape = { ...none, etfFlow: 1, etfFlowAsOf: "2026-11-20" };
+  assert.equal(vetCapital(ok, NOW), ok);
 });
 
 const FD = {

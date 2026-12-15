@@ -1,5 +1,6 @@
 import { dataPath, deskStateFile, writeDeskFile } from "./data-path.ts";
 import { DATA_FEEDS } from "./policy";
+import { usableEtfFlow } from "./free-sources";
 import type { DeskSnapshot, FeedAudit, FeedAuditRow } from "./types";
 
 const RING: FeedAudit[] = [];
@@ -40,8 +41,8 @@ export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
       case "capital":
         return row(
           f.id,
-          snap.capital.etfFlow != null || snap.capital.bars.some((b) => b.usd != null),
-          `ETF flow ${snap.capital.etfFlow ?? "n/a"}`,
+          usableEtfFlow(snap.capital) != null || snap.capital.bars.some((b) => b.usd != null),
+          `ETF flow ${usableEtfFlow(snap.capital) ?? "n/a"}`,
         );
       case "pools":
         return row(f.id, snap.pools.pools.length > 0, `${snap.pools.pools.length} pools · hunt ${snap.pools.reviewedAt}`);

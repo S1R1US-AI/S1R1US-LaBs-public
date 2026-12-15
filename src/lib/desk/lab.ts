@@ -1,3 +1,4 @@
+import { usableEtfFlow } from "./free-sources";
 import type { DeskSnapshot, EmRegion, EmRegionId, Flow } from "./types";
 
 export type LabKnobs = {
@@ -166,7 +167,7 @@ export function knobsFromSnap(snap: DeskSnapshot): LabKnobs {
     cnyOtc: snap.asia.cnyOtc.premiumPct ?? 0,
     emHot: hot,
     emOut: out,
-    etfFlowM: (snap.capital.etfFlow ?? 0) / 1e6,
+    etfFlowM: (usableEtfFlow(snap.capital) ?? 0) / 1e6,
     goldOz: snap.goldBtc.ozPerBtc ?? 18,
   };
 }
@@ -221,7 +222,10 @@ export function overlayLive(live: DeskSnapshot, k: LabKnobs): DeskSnapshot {
     },
     capital: {
       ...live.capital,
-      etfFlow: Number.isFinite(k.etfFlowM) ? k.etfFlowM * 1e6 : live.capital.etfFlow,
+      // A what-if flow is dated now, so the age check on live readings does not drop it.
+      ...(Number.isFinite(k.etfFlowM)
+        ? { etfFlow: k.etfFlowM * 1e6, etfFlowAsOf: new Date().toISOString() }
+        : { etfFlow: usableEtfFlow(live.capital), etfFlowAsOf: live.capital.etfFlowAsOf }),
     },
     goldBtc: {
       ...live.goldBtc,
@@ -261,7 +265,7 @@ export function readStructure(snap: DeskSnapshot): StructureRead {
   const cny = snap.asia.cnyOtc.premiumPct;
   const emHot = snap.em.regions.filter((r) => r.flow === "INFLOW" && (r.premiumPct ?? 0) > 2.5).length;
   const emOut = snap.em.net.outflow;
-  const etf = snap.capital.etfFlow;
+  const etf = usableEtfFlow(snap.capital);
   const oz = snap.goldBtc.ozPerBtc;
   const series = snap.goldBtc.series.map((p) => p.ozPerBtc).filter((n) => Number.isFinite(n) && n > 0);
   const med = series.length >= 8 ? [...series].sort((a, b) => a - b)[Math.floor(series.length / 2)] : null;
