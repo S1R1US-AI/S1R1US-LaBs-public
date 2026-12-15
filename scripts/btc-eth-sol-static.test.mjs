@@ -242,7 +242,8 @@ test("served by the front door with a slash redirect, listed in the sitemap with
   assert.ok(start.includes('"/btc-eth-sol/"'));
   assert.ok(start.includes('pathname === "/btc-eth-sol" || pathname.startsWith("/btc-eth-sol/")'));
   assert.match(nav, /path: "\/btc-eth-sol",\n {4}loc: `\$\{origin\}\/btc-eth-sol\/`,/);
-  assert.ok(nav.includes('[`${origin}/btc-eth-sol/`]: "2026-11-18",'));
+  assert.ok(nav.includes('[`${origin}/btc-eth-sol/`]: "2026-11-19",'));
+  assert.equal(page.match(/"dateModified": "([^"]*)"/)[1], "2026-11-19");
   assert.ok(read("front-door-static/sitemap/index.html").includes('<a href="/btc-eth-sol/"><strong>BTC vs ETH vs SOL</strong></a>'));
 });
 
@@ -253,7 +254,7 @@ test("the page does not link to a Solana flip FAQ answer that is not on this sit
 test("hero image (webp with jpg fallback) and the page's own share image, with the approved alt text", () => {
   const alt = "BTC vs ETH vs SOL: Bitcoin, Ethereum and Solana coins linked on a trading desk with price charts.";
   const og = "https://s1r1us.ai/images/btc-eth-sol/btc-vs-eth-vs-sol-og.jpg";
-  const source = tags(page, "source").find((t) => attr(t, "srcset") === "/images/btc-eth-sol/btc-vs-eth-vs-sol-hero.webp");
+  const source = tags(page, "source").find((t) => (attr(t, "srcset") || "").includes("/images/btc-eth-sol/btc-vs-eth-vs-sol-hero.webp "));
   assert.ok(source, "hero webp source");
   assert.equal(attr(source, "type"), "image/webp");
   const img = tags(page, "img").find((t) => attr(t, "src") === "/images/btc-eth-sol/btc-vs-eth-vs-sol-hero.jpg");
@@ -322,4 +323,90 @@ test("flippening tracker reads the same CoinGecko market values and fails honest
 
 test("earlier FAQ snapshots are kept with their dates and sources", () => {
   assert.ok(page.includes("11:07 AM ET, October 30, 2026: Ethereum's market value was about 4.9 times Solana's, so Solana was worth roughly 20% of Ethereum (CoinGecko data)."));
+});
+
+test("header logo uses the 72 px icon with its display size", () => {
+  const logo = tags(page, "img").find((t) => attr(t, "class") === "brand-logo");
+  assert.ok(logo, "brand logo");
+  assert.equal(attr(logo, "src"), "/images/icon-72.png");
+  assert.equal(attr(logo, "width"), "36");
+  assert.equal(attr(logo, "height"), "36");
+  const png = readFileSync(new URL("../front-door-static/images/icon-72.png", import.meta.url));
+  assert.equal(png.subarray(1, 4).toString("latin1"), "PNG");
+  assert.equal(png.readUInt32BE(16), 72);
+  assert.equal(png.readUInt32BE(20), 72);
+});
+
+test("footer links to Privacy and Terms with trailing slashes", () => {
+  assert.ok(page.includes('<a href="/privacy/">Privacy</a>'));
+  assert.ok(page.includes('<a href="/terms/">Terms</a>'));
+  assert.ok(!page.includes('href="/privacy"') && !page.includes('href="/terms"'));
+});
+
+test("hero offers a smaller 800 px size for webp and jpg, stays eager, with width and height", () => {
+  const sizes = "(max-width: 52rem) calc(100vw - 2.5rem), 52rem";
+  const source = tags(page, "source").find((t) => attr(t, "type") === "image/webp");
+  assert.equal(
+    attr(source, "srcset"),
+    "/images/btc-eth-sol/btc-vs-eth-vs-sol-hero-800.webp 800w, /images/btc-eth-sol/btc-vs-eth-vs-sol-hero.webp 1600w",
+  );
+  assert.equal(attr(source, "sizes"), sizes);
+  const img = tags(page, "img").find((t) => attr(t, "src") === "/images/btc-eth-sol/btc-vs-eth-vs-sol-hero.jpg");
+  assert.equal(
+    attr(img, "srcset"),
+    "/images/btc-eth-sol/btc-vs-eth-vs-sol-hero-800.jpg 800w, /images/btc-eth-sol/btc-vs-eth-vs-sol-hero.jpg 1600w",
+  );
+  assert.equal(attr(img, "sizes"), sizes);
+  assert.equal(attr(img, "loading"), "eager");
+  assert.equal(attr(img, "width"), "1600");
+  assert.equal(attr(img, "height"), "900");
+  for (const [n, w, h] of [
+    ["btc-vs-eth-vs-sol-hero-800.webp", 800, 450],
+    ["btc-vs-eth-vs-sol-hero-800.jpg", 800, 450],
+  ]) {
+    const buf = readFileSync(new URL(`../front-door-static/images/btc-eth-sol/${n}`, import.meta.url));
+    assert.ok(buf.length > 0 && buf.length < 99360, n);
+    if (n.endsWith(".jpg")) {
+      let i = 2;
+      let found = false;
+      while (i < buf.length) {
+        if (buf[i] !== 0xff) break;
+        const marker = buf[i + 1];
+        const len = buf.readUInt16BE(i + 2);
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          assert.equal(buf.readUInt16BE(i + 5), h, n);
+          assert.equal(buf.readUInt16BE(i + 7), w, n);
+          found = true;
+          break;
+        }
+        i += 2 + len;
+      }
+      assert.ok(found, n + " size");
+    } else {
+      assert.equal(buf.subarray(0, 4).toString("latin1"), "RIFF", n);
+      assert.equal(buf.subarray(8, 12).toString("latin1"), "WEBP", n);
+      const chunk = buf.subarray(12, 16).toString("latin1");
+      if (chunk === "VP8 ") {
+        assert.equal(buf.readUInt16LE(26) & 0x3fff, w, n);
+        assert.equal(buf.readUInt16LE(28) & 0x3fff, h, n);
+      } else if (chunk === "VP8L") {
+        const bits = buf.readUInt32LE(21);
+        assert.equal((bits & 0x3fff) + 1, w, n);
+        assert.equal(((bits >> 14) & 0x3fff) + 1, h, n);
+      } else if (chunk === "VP8X") {
+        assert.equal(buf.readUIntLE(24, 3) + 1, w, n);
+        assert.equal(buf.readUIntLE(27, 3) + 1, h, n);
+      } else {
+        assert.fail(chunk);
+      }
+    }
+  }
+});
+
+test("nav row uses the page's own title and description", () => {
+  const title = page.match(/<title>([^<]*)<\/title>/)[1];
+  const d = page.match(/<meta name="description" content="([^"]*)"/)[1];
+  const row = nav.split('path: "/btc-eth-sol",')[1].split("  },")[0];
+  assert.ok(row.includes(`title: ${JSON.stringify(title)},`), row);
+  assert.ok(row.includes(`hint: ${JSON.stringify(d)},`), row);
 });
