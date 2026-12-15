@@ -2551,6 +2551,9 @@ function servedSnap(snap: DeskSnapshot): DeskSnapshot {
   if (next.freeData) {
     const freeData = restampFreeData(next.freeData, Date.now());
     if (freeData !== next.freeData) next = { ...next, freeData };
+    // The ledger backup holder row is kept, refreshed or dropped for now, the same way a fill does it.
+    const holders = withStrategyBackup(next.holders.holders, freeData.strategyLedger, Date.now());
+    if (holders !== next.holders.holders) next = { ...next, holders: { ...next.holders, holders } };
   }
   return { ...next, feedAudit: scoreFeedsPure(next) };
 }
@@ -2875,8 +2878,16 @@ function stitchCore(
       btcRegions: BTC_REGIONS,
     },
     feedAudit: { at: "", pullMs: 0, ok: 0, fail: 0, rows: [] },
-    freeData: prev?.freeData,
+    // Marks carried over from the earlier snapshot are worked out again for now, so the check recorded
+    // below (history, audit file and log line) never calls a reading healthy after its age limit.
+    freeData: prev?.freeData ? restampFreeData(prev.freeData, Date.now()) : prev?.freeData,
   };
+  if (snapshot.freeData) {
+    // The carried holder list gets the same ledger backup step as a fill or a serve, for now, so the
+    // check recorded below (history, audit file and log line) counts the holders a caller is served.
+    const holders = withStrategyBackup(snapshot.holders.holders, snapshot.freeData.strategyLedger, Date.now());
+    if (holders !== snapshot.holders.holders) snapshot.holders = { ...snapshot.holders, holders };
+  }
   snapshot.strategy = snapshot.strategy.products.length ? snapshot.strategy : prev?.strategy ?? snapshot.strategy;
   if (snapshot.btc.price != null) {
     snapshot.errors = errors.filter((e) => !/lane timeout|dead host|timeout /i.test(e));

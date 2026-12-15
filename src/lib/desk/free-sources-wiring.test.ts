@@ -815,7 +815,12 @@ test("a restored or served snapshot marks old debt and CoinMarketCap readings st
 test("when a snapshot's stale marks cannot be worked out, the call fails and never serves the old fresh marks", async () => {
   // A snapshot saved while the CoinMarketCap reading was fresh, whose stamp cannot be read.
   const unreadable = (): DeskSnapshot => {
+    // Made with nothing held, because a new core build now works out the held snapshot's marks again,
+    // and a held snapshot whose stamp cannot be read would make the skeleton itself fail.
+    const held = deskInternals.liveSnapshot();
+    deskInternals.reset();
     const s = deskInternals.skeletonSnapshot();
+    if (held) deskInternals.setSnapshot(held);
     const bad = stamp("cmc", { asOf: QUOTE.lastUpdated });
     Object.defineProperty(bad, "ok", {
       get() {
@@ -1070,14 +1075,25 @@ test("a served or restored snapshot always carries a feed check equal to a fresh
 });
 
 test("serving or restoring a snapshot scores its feed check without writing the audit file, logging, or adding to the recent history", async () => {
-  const { readFileSync, statSync, rmSync } = await import("node:fs");
+  const { readFileSync, openSync, fstatSync, closeSync, rmSync } = await import("node:fs");
   const { dataPath, deskStateFile } = await import("./data-path.ts");
   const { scoreFeedsPure, recentFeedAudits } = await import("./feed-audit.ts");
   const auditFile = dataPath(deskStateFile("desk-feed-audit.json"));
+  // Opened once and read through that handle, so the check, the size and the text are the same file.
   const fileState = () => {
-    if (!existsSync(auditFile)) return "missing";
-    const st = statSync(auditFile);
-    return st.mtimeMs + " " + st.size + " " + readFileSync(auditFile, "utf8");
+    let fd: number;
+    try {
+      fd = openSync(auditFile, "r");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+      throw e;
+    }
+    try {
+      const st = fstatSync(fd);
+      return st.mtimeMs + " " + st.size + " " + readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
+    }
   };
   const NOW = "2026-11-20T21:15:00.000Z";
   const savedSnap = (): DeskSnapshot => {
@@ -1401,6 +1417,13 @@ let scoreFeedsPure: typeof import("./feed-audit.ts").scoreFeedsPure;
 const LIMIT_IDS = ["fiscal", "strategy", "optech", "cmc"] as const;
 const LIMIT_ASOF = "2026-11-20T21:10:00.000Z";
 // Saved while every reading was fresh, so every saved mark and the saved check say fresh.
+// The snapshot without its feed check and without each free-source stamp's stale mark: what serving
+// a held snapshot may work out again. Everything else must be the held snapshot's own.
+function apartFromStaleMarksAndCheck(s: DeskSnapshot) {
+  const { feedAudit: _check, ...rest } = s;
+  if (!rest.freeData) return rest;
+  return { ...rest, freeData: { ...rest.freeData, stamps: rest.freeData.stamps.map(({ stale: _mark, ...st }) => st) } };
+}
 function snapshotSavedFresh(): DeskSnapshot {
   const s = deskInternals.skeletonSnapshot();
   const base: DeskSnapshot = {
@@ -1434,6 +1457,8 @@ test("a caller that waits on a build and gets the held snapshot back sees a read
         assert.equal(Date.now(), target, "the clock reads the target when the wait ends, " + where);
         const served = await call;
         assert.equal(deskInternals.liveSnapshot(), held, "the caller got the held snapshot, not a new build, " + where);
+        assert.equal(served.fetchedAt, held.fetchedAt, "served at the held snapshot's own time, not a new skeleton, " + where);
+        assert.deepEqual(apartFromStaleMarksAndCheck(served), apartFromStaleMarksAndCheck(held), "served is the held snapshot apart from its stale marks and feed check, " + where);
         assert.equal(served.freeData!.stamps.find((x) => x.id === id)!.stale, want, where);
         assert.deepEqual(served.feedAudit, scoreFeedsPure(served), "served check equals a fresh check, " + where);
       }
@@ -1543,11 +1568,168 @@ test("when the first check of a held snapshot fails once and the fallback checks
         const served = await call;
         assert.equal(threw, 1, "the first check threw once, so the fallback checked it again, " + where);
         assert.equal(deskInternals.liveSnapshot(), held, "the caller got the held snapshot, not a new build, " + where);
+        assert.equal(served.fetchedAt, held.fetchedAt, "served at the held snapshot's own time, not a new skeleton, " + where);
+        assert.deepEqual(apartFromStaleMarksAndCheck(served), apartFromStaleMarksAndCheck(held), "served is the held snapshot apart from its stale marks and feed check, " + where);
         assert.equal(served.freeData!.stamps.find((x) => x.id === id)!.stale, want, where);
         assert.deepEqual(served.feedAudit, scoreFeedsPure(served), "served check equals a fresh check, " + where);
       }
     }
   } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a paused desk that serves or restores a snapshot drops the ledger backup holder row once the ledger is past its age limit, as a fill does", async () => {
+  const LEDGER_ASOF = "2026-11-16";
+  const STRATEGY_LIMIT = 21 * 86_400_000; // written out here, not read from the source
+  const fund = { rank: 1, name: "Big Fund", btc: 900_000, usd: null, sharePct: null, country: "US", held: "ETF", url: "https://example.com/fund" };
+  const backup = { rank: 2, name: "Strategy", btc: 850_849, usd: null, sharePct: null, country: "US", held: "Public company treasury", url: STRATEGY_LEDGER_URL };
+  const savedSnap = (): DeskSnapshot => {
+    const s = deskInternals.skeletonSnapshot();
+    const base: DeskSnapshot = {
+      ...s,
+      btc: { ...s.btc, price: 90_000 },
+      holders: { ...s.holders, holders: [fund, backup] },
+      freeData: {
+        debt: DEBT,
+        strategyLedger: { btc: 850_849, avgCostUsd: null, totalCostUsdM: null, lastBuyBtc: null, lastBuyPriceUsd: null, asOf: LEDGER_ASOF },
+        cmc: [QUOTE],
+        cmcBtcGapPct: null,
+        stamps: LIMIT_IDS.map((id) => stamp(id, { asOf: id === "strategy" ? LEDGER_ASOF : LIMIT_ASOF })),
+      },
+    };
+    return { ...base, feedAudit: scoreFeedsPure(base) };
+  };
+  try {
+    ({ scoreFeedsPure } = await import("./feed-audit.ts"));
+    for (const [extraMs, kept] of [[0, true], [1, false]] as const) {
+      for (const p of servePaths) {
+        const where = (extraMs === 0 ? "at its age limit" : "1 ms past its age limit") + ": " + p.label;
+        fresh();
+        clockAt(new Date(Date.parse(LEDGER_ASOF) + STRATEGY_LIMIT + extraMs).toISOString());
+        const served = await p.serve(savedSnap());
+        const rows = served.holders.holders;
+        assert.equal(rows.some((h) => h.url === STRATEGY_LEDGER_URL), kept, "the backup row, " + where);
+        assert.ok(rows.some((h) => h.url === fund.url), "the other holder stays, " + where);
+        assert.deepEqual(rows.map((h) => h.rank), rows.map((_, i) => i + 1), "ranks run 1, 2, ... , " + where);
+      }
+    }
+  } finally {
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+test("a new core build works out the carried-over stale marks again before it records its feed check", async () => {
+  const { readFileSync, rmSync } = await import("node:fs");
+  const { dataPath, deskStateFile } = await import("./data-path.ts");
+  const { recentFeedAudits } = await import("./feed-audit.ts");
+  const auditFile = dataPath(deskStateFile("desk-feed-audit.json"));
+  const rej = { status: "rejected", reason: new Error("deferred") } as const;
+  const realInfo = console.info;
+  try {
+    ({ scoreFeedsPure } = await import("./feed-audit.ts"));
+    for (const id of ["fiscal", "cmc"] as const) {
+      for (const [extraMs, want] of [[0, false], [1, true]] as const) {
+        const where = id + (extraMs === 0 ? " at its age limit" : " 1 ms past its age limit");
+        fresh();
+        clockAt(new Date(Date.parse(LIMIT_ASOF) + LIMIT_MS_BY_ID[id] + extraMs).toISOString());
+        // The earlier snapshot was saved while every reading was fresh, so its marks say fresh.
+        const prev = snapshotSavedFresh();
+        rmSync(auditFile, { force: true });
+        const logged: string[] = [];
+        console.info = (...args: unknown[]) => {
+          logged.push(args.map(String).join(" "));
+        };
+        let core: DeskSnapshot;
+        try {
+          core = deskInternals.stitchCore(Date.now(), [], rej, rej, rej, rej, rej, rej, rej, rej, prev);
+        } finally {
+          console.info = realInfo;
+        }
+        assert.equal(core.freeData!.stamps.find((x) => x.id === id)!.stale, want, "the new build's mark, " + where);
+        const rowOk = (a: DeskSnapshot["feedAudit"]) => a.rows.find((r) => r.id === id)!.ok;
+        assert.equal(rowOk(core.feedAudit), !want, "the new build's check row, " + where);
+        assert.deepEqual(core.feedAudit, scoreFeedsPure(core), "the new build's check equals a fresh check, " + where);
+        assert.deepEqual(recentFeedAudits()[0], core.feedAudit, "the recorded history entry is that check, " + where);
+        const file = JSON.parse(readFileSync(auditFile, "utf8")) as { latest: DeskSnapshot["feedAudit"] };
+        assert.equal(rowOk(file.latest), !want, "the recorded audit file row, " + where);
+        const line = logged.find((l) => l.startsWith("[desk-feeds]")) ?? "";
+        assert.ok(line, "the new build logs one feed line, " + where);
+        assert.equal(line.includes(id), want, "the logged line names the reading only when it is stale, " + where);
+      }
+    }
+  } finally {
+    console.info = realInfo;
+    mock.timers.reset();
+  }
+});
+
+test("a new core build drops the carried ledger backup holder row once the ledger is past its age limit before it records its feed check", async () => {
+  const { readFileSync, rmSync } = await import("node:fs");
+  const { dataPath, deskStateFile } = await import("./data-path.ts");
+  const { recentFeedAudits } = await import("./feed-audit.ts");
+  const auditFile = dataPath(deskStateFile("desk-feed-audit.json"));
+  const rej = { status: "rejected", reason: new Error("deferred") } as const;
+  const LEDGER_ASOF = "2026-11-16";
+  const STRATEGY_LIMIT = 21 * 86_400_000; // written out here, not read from the source
+  const backup = { rank: 1, name: "Strategy", btc: 850_849, usd: null, sharePct: null, country: "US", held: "Public company treasury", url: STRATEGY_LEDGER_URL };
+  // An earlier snapshot whose holder list is only the ledger backup row, saved while the ledger was fresh.
+  const prevBackupOnly = (): DeskSnapshot => {
+    const s = deskInternals.skeletonSnapshot();
+    const base: DeskSnapshot = {
+      ...s,
+      btc: { ...s.btc, price: 90_000 },
+      holders: { ...s.holders, holders: [backup] },
+      freeData: {
+        debt: DEBT,
+        strategyLedger: { btc: 850_849, avgCostUsd: null, totalCostUsdM: null, lastBuyBtc: null, lastBuyPriceUsd: null, asOf: LEDGER_ASOF },
+        cmc: [QUOTE],
+        cmcBtcGapPct: null,
+        stamps: LIMIT_IDS.map((id) => stamp(id, { asOf: id === "strategy" ? LEDGER_ASOF : LIMIT_ASOF })),
+      },
+    };
+    return { ...base, feedAudit: scoreFeedsPure(base) };
+  };
+  const realInfo = console.info;
+  try {
+    ({ scoreFeedsPure } = await import("./feed-audit.ts"));
+    for (const [extraMs, count] of [[0, 1], [1, 0]] as const) {
+      const where = extraMs === 0 ? "at its age limit" : "1 ms past its age limit";
+      fresh();
+      clockAt(new Date(Date.parse(LEDGER_ASOF) + STRATEGY_LIMIT + extraMs).toISOString());
+      const prev = prevBackupOnly();
+      rmSync(auditFile, { force: true });
+      const logged: string[] = [];
+      console.info = (...args: unknown[]) => {
+        logged.push(args.map(String).join(" "));
+      };
+      let core: DeskSnapshot;
+      try {
+        core = deskInternals.stitchCore(Date.now(), [], rej, rej, rej, rej, rej, rej, rej, rej, prev);
+      } finally {
+        console.info = realInfo;
+      }
+      // The copy a caller is served from the new build, held in memory.
+      deskInternals.setSnapshot(core);
+      const served = await loadSnapshot(false);
+      const holdersRow = (a: DeskSnapshot["feedAudit"]) => a.rows.find((r) => r.id === "holders")!;
+      const want = { ok: count > 0, detail: count + " holders" };
+      const pick = (r: { ok: boolean; detail: string }) => ({ ok: r.ok, detail: r.detail });
+      assert.equal(served.holders.holders.length, count, "the served copy's holder count, " + where);
+      assert.deepEqual(pick(holdersRow(served.feedAudit)), want, "the served copy's holders check row, " + where);
+      assert.equal(core.holders.holders.length, count, "the new build's holder count, " + where);
+      assert.deepEqual(pick(holdersRow(core.feedAudit)), want, "the new build's saved holders check row, " + where);
+      assert.deepEqual(pick(holdersRow(core.feedAudit)), pick(holdersRow(served.feedAudit)), "the saved holders check row matches the served copy's, " + where);
+      assert.deepEqual(recentFeedAudits()[0], core.feedAudit, "the recorded history entry is the new build's check, " + where);
+      const file = JSON.parse(readFileSync(auditFile, "utf8")) as { latest: DeskSnapshot["feedAudit"] };
+      assert.deepEqual(pick(holdersRow(file.latest)), want, "the recorded audit file holders row, " + where);
+      const line = logged.find((l) => l.startsWith("[desk-feeds]")) ?? "";
+      assert.ok(line, "the new build logs one feed line, " + where);
+      assert.equal(line.includes("holders"), count === 0, "the logged line names holders only when none are left, " + where);
+    }
+  } finally {
+    console.info = realInfo;
     mock.timers.reset();
   }
 });
