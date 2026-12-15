@@ -9,7 +9,9 @@
  * - durable:      durable folder set; planted copies in the temp folder are ignored and
  *                 writes do not follow a planted symlink.
  * - symlink-dir:  no durable folder; the state folder is a symlink to a folder of planted files.
+ *                 The planted gate file says OPEN; the gate must not read it and stays closed.
  * - open-dir:     no durable folder; the state folder is pre-made with mode 0777 and planted files.
+ *                 The planted gate file says OPEN; the gate must not read it and stays closed.
  * - symlink-file: no durable folder; a real 0700 state folder whose store files are symlinks
  *                 to planted files.
  * - control:      no durable folder; a real 0700 state folder with the same rows as regular
@@ -81,9 +83,11 @@ function panelState(dp: Loaded["dp"]): unknown {
 }
 
 /** Every loader must ignore the planted rows. */
-function expectIgnored(l: Loaded, label: string) {
+function expectIgnored(l: Loaded, label: string, gateOpen = true) {
   if (l.admin.peekAppAdmin("hostile-admin")) fail(`${label}: app-admin loader returned a planted row`);
-  if (l.gate.isAgentCommOpen() !== true) fail(`${label}: agent-gate loader returned planted closed state`);
+  if (l.gate.isAgentCommOpen() !== gateOpen) {
+    fail(gateOpen ? `${label}: agent-gate loader returned planted closed state` : `${label}: agent-gate loader did not fail closed on an unsafe state folder`);
+  }
   const store = l.lock.peekLockStore();
   if (store.mode !== "SIM" || store.by === "system") fail(`${label}: panel-lock loader returned planted state`);
   const panel = panelState(l.dp) as { panelLock?: boolean } | null;
@@ -145,9 +149,12 @@ async function scenarioNoDurable(kind: string, tmp: string) {
   if (kind === "symlink-dir") {
     const attacker = join(tmp, "attacker-state");
     plantAll(attacker);
+    // The planted gate says OPEN, so a gate that read it would open.
+    writeFileSync(join(attacker, GATE), JSON.stringify(goodGate), { mode: 0o600 });
     symlinkSync(attacker, stateDir);
   } else if (kind === "open-dir") {
     plantAll(stateDir);
+    writeFileSync(join(stateDir, GATE), JSON.stringify(goodGate), { mode: 0o600 });
     chmodSync(stateDir, 0o777);
   } else if (kind === "symlink-file") {
     const attacker = join(tmp, "attacker-files");
@@ -176,7 +183,13 @@ async function scenarioNoDurable(kind: string, tmp: string) {
     return;
   }
   if (l.dp.deskStateDirIsSafe() && kind !== "symlink-file") fail(`${kind}: unsafe state folder passed the check`);
-  expectIgnored(l, kind);
+  if (kind === "symlink-dir" || kind === "open-dir") {
+    // The folder fails its safety checks: planted rows are ignored, and the gate fails closed
+    // instead of falling back to its OPEN default.
+    expectIgnored(l, kind, false);
+  } else {
+    expectIgnored(l, kind);
+  }
   // The read side never creates or repairs the folder.
   const st = lstatSync(stateDir);
   if (kind === "symlink-dir" && !st.isSymbolicLink()) fail("symlink-dir: reader replaced the symlink");

@@ -1084,10 +1084,12 @@ test("serving or restoring a snapshot scores its feed check without writing the 
     fstatSync: fsDefault.fstatSync!,
     statSync: fsDefault.statSync!,
     lstatSync: fsDefault.lstatSync!,
+    readFileSync: fsDefault.readFileSync!,
   };
   const auditFds = new Set<unknown>();
   const fstatFds: unknown[] = [];
   let pathChecksWhileReading = 0;
+  let readsByPath = 0;
   fsDefault.openSync = (...a: unknown[]) => {
     const fd = realFs.openSync(...a);
     if (a[0] === auditFile) auditFds.add(fd);
@@ -1100,6 +1102,10 @@ test("serving or restoring a snapshot scores its feed check without writing the 
   fsDefault.fstatSync = (...a: unknown[]) => {
     if (auditFds.has(a[0])) fstatFds.push(a[0]);
     return realFs.fstatSync(...a);
+  };
+  fsDefault.readFileSync = (...a: unknown[]) => {
+    if (a[0] === auditFile) readsByPath++;
+    return realFs.readFileSync(...a);
   };
   fsDefault.statSync = (...a: unknown[]) => {
     if (auditFds.size > 0) pathChecksWhileReading++;
@@ -1197,11 +1203,12 @@ test("serving or restoring a snapshot scores its feed check without writing the 
     clockAt(NOW);
     // One recorded check, as a build makes, so the file and the history hold something to compare.
     scoreFeeds(savedSnap());
-    assert.ok(existsSync(auditFile), "the recorded check wrote the audit file");
-    // Read the file while it exists, so the check through the open handle really runs.
+    // Read the file once through its open handle, so the check and the text are the same file.
     const recorded = fileState();
-    assert.notEqual(recorded, "missing", "the recorded audit file can be read");
-    assert.equal(recorded.split(" ").slice(2).join(" "), readFileSync(auditFile, "utf8"), "the read gives the audit file text");
+    assert.notEqual(recorded, "missing", "the recorded check wrote the audit file and it can be read");
+    const recordedText = recorded.split(" ").slice(2).join(" ");
+    assert.ok(recordedText.length > 0, "the read gives the audit file text");
+    assert.equal(typeof (JSON.parse(recordedText) as { latest?: unknown }).latest, "object", "the audit file holds the recorded check");
     for (const p of paths) {
       fresh();
       clockAt(NOW);
@@ -1304,6 +1311,7 @@ test("serving or restoring a snapshot scores its feed check without writing the 
   }
   assert.ok(fstatFds.length > 0, "the audit file is checked with fstat on its open handle");
   assert.equal(pathChecksWhileReading, 0, "the audit file is never checked again by its path while it is read");
+  assert.equal(readsByPath, 0, "the audit file is never read by its path, only through its open handle");
 });
 
 test("the audit-file test gives the test data folder back to the one the run started with", () => {
