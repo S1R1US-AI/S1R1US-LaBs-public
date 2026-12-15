@@ -573,11 +573,19 @@ test("an old ETF flow never reaches the stance, the melt-up check or the lab, on
       assert.ok(back, "the saved snapshot came back");
       readsNoFlow(back, "restored last-good, dated " + d);
     }
-    // A saved tape from before the flow had its own date reads the general date, which here is 2026-11-20: fresh.
+    // A saved tape from before the flow had its own date has no date for the flow, so the flow has no vote,
+    // even when the tape's general date (here 2026-11-20) is today.
     writeLastGood(saved(undefined));
     deskInternals.reset();
     deskInternals.hydrateLastGood();
-    assert.equal(deskInternals.liveSnapshot()!.capital.etfFlow, 5e8, "an older saved tape with a recent date keeps its flow");
+    readsNoFlow(deskInternals.liveSnapshot()!, "older saved tape with a recent tape date");
+    // The same tape on the early build over a cached snapshot, and straight into the stance.
+    const legacySnap = saved(undefined);
+    deskInternals.setSnapshot(legacySnap);
+    readsNoFlow(deskInternals.skeletonSnapshot(), "undated flow on a build over a cached snapshot");
+    assert.equal(earnings(legacySnap).stance, "HOLD", "an undated flow does not vote");
+    assert.equal(meltCheck(legacySnap), true, "an undated flow does not trip the melt-up check");
+    assert.equal(knobsFromSnap(legacySnap).etfFlowM, 0, "the lab starts from no flow");
     writeLastGood(saved("2026-11-19"));
     deskInternals.reset();
     deskInternals.hydrateLastGood();
@@ -606,6 +614,16 @@ test("an old ETF flow never reaches the stance, the melt-up check or the lab, on
     const capRow = (s: DeskSnapshot) => scoreFeeds({ ...s, errors: [] }).rows.find((r) => r.id === "capital")!;
     assert.equal(capRow(raw).detail, "ETF flow n/a");
     assert.equal(capRow(snapWith("2026-11-19")).detail, "ETF flow 500000000");
+    // The row's health follows the flow's freshness. With no capital bar carrying a value, an old, undated
+    // or oversize flow cannot make it healthy, and a fresh one does.
+    const noBars = (s: DeskSnapshot): DeskSnapshot => ({ ...s, capital: { ...s.capital, bars: s.capital.bars.map((b) => ({ ...b, usd: null })) } });
+    assert.equal(capRow(noBars(snapWith("2026-11-19"))).ok, true, "a fresh flow alone is healthy");
+    assert.equal(capRow(noBars(snapWith("2026-11-01", 9e8))).ok, false, "an old flow alone is not healthy");
+    assert.equal(capRow(noBars(snapWith(null))).ok, false, "an undated flow alone is not healthy");
+    assert.equal(capRow(noBars(legacySnap)).ok, false, "a flow from a saved older-format tape alone is not healthy");
+    assert.equal(capRow(noBars(snapWith("2026-11-19", 1e18))).ok, false, "an oversize flow alone is not healthy");
+    assert.equal(capRow(noBars(snapWith("2026-11-01", 9e8))).detail, "ETF flow n/a");
+    assert.equal(capRow(snapWith("2026-11-01", 9e8)).ok, true, "capital bars with values keep the row healthy on their own");
 
     // A paused desk serves the restored snapshot as it is, so that is checked too.
     try {
@@ -630,6 +648,851 @@ test("an old ETF flow never reaches the stance, the melt-up check or the lab, on
     await deskInternals.assembleFill(Date.now(), kept);
     assert.equal(deskInternals.liveSnapshot()!.capital.etfFlow, 5e8, "and keeps a recent one");
   } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a caller waiting on a refresh that fails gets the saved text, never the failure", async () => {
+  const keep = process.env[CMC_KEY_ENV];
+  try {
+    fresh();
+    delete process.env[CMC_KEY_ENV];
+    clockAt("2026-11-20T21:15:00.000Z");
+    let up = true;
+    let open: () => void = () => undefined;
+    let gate: Promise<void> | null = null;
+    answer = async (url) => {
+      if (new URL(url).hostname !== OPTECH_HOST) return new Response("", { status: 503 });
+      if (gate) await gate;
+      return up ? new Response(OPTECH_FEED, { status: 200 }) : new Response("", { status: 503 });
+    };
+    const hasOptech = (list: { source: string }[]) => list.some((h) => h.source === "Bitcoin Optech");
+    assert.ok(hasOptech(await deskInternals.headlines()), "the first reading has the entry");
+    // Past the cache time, the next two callers ask while one refresh is still open, and that refresh fails.
+    mock.timers.tick(31 * 60_000);
+    up = false;
+    gate = new Promise<void>((r) => {
+      open = r;
+    });
+    const starter = deskInternals.headlines();
+    // The refresh is slow: a whole cache period passes before the next caller asks, so that caller
+    // cannot be served from the cache and waits on the refresh that is still open.
+    mock.timers.tick(31 * 60_000);
+    const waiter = deskInternals.headlines();
+    await new Promise((r) => setImmediate(r));
+    open();
+    const [a, b] = await Promise.all([starter, waiter]);
+    assert.equal(callsTo(OPTECH_HOST).length, 2, "both callers shared the one failing request");
+    assert.ok(hasOptech(a), "the caller that started the refresh gets the saved entry");
+    assert.ok(hasOptech(b), "the caller that waited gets the saved entry too, not the failure");
+  } finally {
+    mock.timers.reset();
+    if (keep !== undefined) process.env[CMC_KEY_ENV] = keep;
+  }
+});
+
+test("a paused desk that reads the saved snapshot while a build runs still checks the ETF flow", async () => {
+  try {
+    fresh();
+    mock.timers.reset();
+    // The warm-up timer the first call starts is stubbed with the clock, so nothing is left running.
+    mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse("2026-11-20T21:15:00.000Z") });
+    const saved = (flowDate: string): DeskSnapshot => {
+      const s = deskInternals.skeletonSnapshot();
+      return { ...s, btc: { ...s.btc, price: 90_000 }, capital: { ...SAVED_CAPITAL, asOf: "2026-11-20", etfFlow: 5e8, etfFlowAsOf: flowDate } };
+    };
+    for (const [d, want] of [["2026-11-10", null], ["2026-11-19", 5e8]] as const) {
+      writeLastGood(saved(d));
+      deskInternals.reset();
+      const run = loadSnapshot(true); // the build starts, then waits on its first import
+      setTapeFrozen(true); // the desk is paused before that import comes back
+      deskInternals.reset(); // and no snapshot is held in memory, so the saved one is read
+      try {
+        assert.equal((await run).capital.etfFlow, want, "flow dated " + d);
+      } finally {
+        setTapeFrozen(false);
+      }
+    }
+  } finally {
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+test("a restored or served snapshot marks old debt and CoinMarketCap readings stale from their timestamps", async () => {
+  const { debtTile } = await import("./free-sources.ts");
+  const savedSnap = (): DeskSnapshot => {
+    const s = deskInternals.skeletonSnapshot();
+    const freeData: FreeDataTape = {
+      debt: DEBT,
+      strategyLedger: null,
+      cmc: [QUOTE],
+      cmcBtcGapPct: null,
+      // Saved while both readings were fresh, so both marks say fresh.
+      stamps: [stamp("fiscal", { asOf: DEBT.asOf }), stamp("cmc", { asOf: QUOTE.lastUpdated })],
+    };
+    const full = { ...s, btc: { ...s.btc, price: 90_000 }, freeData };
+    return { ...full, feedAudit: scoreFeeds(full) };
+  };
+  const marks = (s: DeskSnapshot) => {
+    const st = (id: string) => s.freeData!.stamps.find((x) => x.id === id)!;
+    const rows = s.feedAudit.rows;
+    return {
+      fiscal: st("fiscal").stale,
+      cmc: st("cmc").stale,
+      debtTile: debtTile(s.freeData)!.stale,
+      fiscalRow: rows.find((r) => r.id === "fiscal")!.ok,
+      cmcRow: rows.find((r) => r.id === "cmc")!.ok,
+    };
+  };
+  try {
+    // Restored soon after saving: both readings are still fresh.
+    fresh();
+    clockAt("2026-11-20T21:15:00.000Z");
+    writeLastGood(savedSnap());
+    deskInternals.reset();
+    deskInternals.hydrateLastGood();
+    assert.deepEqual(marks(deskInternals.liveSnapshot()!), { fiscal: false, cmc: false, debtTile: false, fiscalRow: true, cmcRow: true }, "restored while fresh");
+
+    // Restored an hour later: the CoinMarketCap quote (limit 15 minutes) is old, the debt is not.
+    writeLastGood(savedSnap());
+    deskInternals.reset();
+    clockAt("2026-11-20T22:15:00.000Z");
+    deskInternals.hydrateLastGood();
+    assert.deepEqual(marks(deskInternals.liveSnapshot()!), { fiscal: false, cmc: true, debtTile: false, fiscalRow: true, cmcRow: false }, "restored an hour later");
+
+    // Restored ten days later: the debt record (limit 6 days) is old too.
+    writeLastGood(savedSnap());
+    deskInternals.reset();
+    clockAt("2026-11-30T21:15:00.000Z");
+    deskInternals.hydrateLastGood();
+    assert.deepEqual(marks(deskInternals.liveSnapshot()!), { fiscal: true, cmc: true, debtTile: true, fiscalRow: false, cmcRow: false }, "restored ten days later");
+
+    // A paused desk serves the saved snapshot straight from disk.
+    writeLastGood(savedSnap());
+    deskInternals.reset();
+    clockAt("2026-11-30T21:15:00.000Z");
+    setTapeFrozen(true);
+    try {
+      assert.deepEqual(marks(await loadSnapshot(false)), { fiscal: true, cmc: true, debtTile: true, fiscalRow: false, cmcRow: false }, "paused desk, saved snapshot");
+    } finally {
+      setTapeFrozen(false);
+    }
+
+    // A snapshot held in memory is served again later, and its marks follow the clock.
+    fresh();
+    clockAt("2026-11-20T21:24:00.000Z");
+    deskInternals.setSnapshot(savedSnap());
+    assert.deepEqual(marks(await loadSnapshot(false)), { fiscal: false, cmc: false, debtTile: false, fiscalRow: true, cmcRow: true }, "served while fresh");
+    // Eleven minutes on, the quote (dated 21:10) is past its 15-minute limit. The held snapshot was
+    // stored at 21:24, so it is only two minutes old and is served straight from the cache.
+    mock.timers.tick(2 * 60_000);
+    assert.deepEqual(marks(await loadSnapshot(false)), { fiscal: false, cmc: true, debtTile: false, fiscalRow: true, cmcRow: false }, "served from the cache after the quote aged");
+    mock.timers.tick(60 * 60_000);
+    assert.equal(marks(await loadSnapshot(false)).cmc, true, "served an hour later: the CoinMarketCap quote is stale");
+    deskInternals.setSnapshot(savedSnap());
+    setTapeFrozen(true);
+    try {
+      mock.timers.tick(10 * 86_400_000);
+      assert.deepEqual(marks(await loadSnapshot(false)), { fiscal: true, cmc: true, debtTile: true, fiscalRow: false, cmcRow: false }, "paused desk, snapshot in memory");
+    } finally {
+      setTapeFrozen(false);
+    }
+
+    // A reading whose refresh failed stays stale even when its timestamp is recent.
+    fresh();
+    clockAt("2026-11-20T21:15:00.000Z");
+    const failed = savedSnap();
+    failed.freeData = { ...failed.freeData!, stamps: [stamp("fiscal", { asOf: DEBT.asOf, ok: false, stale: true }), stamp("cmc")] };
+    deskInternals.setSnapshot(failed);
+    assert.equal(marks(await loadSnapshot(false)).fiscal, true, "a failed debt refresh stays stale");
+  } finally {
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+test("when a snapshot's stale marks cannot be worked out, the call fails and never serves the old fresh marks", async () => {
+  // A snapshot saved while the CoinMarketCap reading was fresh, whose stamp cannot be read.
+  const unreadable = (): DeskSnapshot => {
+    const s = deskInternals.skeletonSnapshot();
+    const bad = stamp("cmc", { asOf: QUOTE.lastUpdated });
+    Object.defineProperty(bad, "ok", {
+      get() {
+        throw new Error("stamp read failed");
+      },
+    });
+    const freeData: FreeDataTape = { debt: DEBT, strategyLedger: null, cmc: [QUOTE], cmcBtcGapPct: null, stamps: [bad] };
+    return { ...s, btc: { ...s.btc, price: 90_000 }, freeData };
+  };
+  try {
+    fresh();
+    mock.timers.reset();
+    // The warm-up timer the first call starts is stubbed with the clock, so nothing is left running.
+    mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse("2026-11-20T21:24:00.000Z") });
+    deskInternals.setSnapshot(unreadable());
+    // Served straight from the cache while young: the marks cannot be worked out, so the call fails.
+    await assert.rejects(loadSnapshot(false), /stamp read failed/, "young cache");
+
+    // An hour later the cache is old enough to start a refresh, which does not finish within the wait,
+    // so the old snapshot is served. Its marks still cannot be worked out. The fallback after the first
+    // failure works them out again, fails the same way, and the call fails. It never returns the saved
+    // snapshot with the marks it was stored with (the CoinMarketCap reading read fresh then).
+    mock.timers.reset();
+    mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse("2026-11-20T22:24:00.000Z") });
+    let served: DeskSnapshot | undefined;
+    await assert.rejects(
+      loadSnapshot(false).then((s) => {
+        served = s;
+        return s;
+      }),
+      /stamp read failed/,
+      "old cache served after the refresh wait",
+    );
+    assert.equal(served, undefined, "no snapshot was handed out");
+
+    // Once the stamp can be read again, the same cache is served with its marks worked out for now.
+    const readable = unreadable();
+    readable.freeData = { ...readable.freeData!, stamps: [stamp("cmc", { asOf: QUOTE.lastUpdated })] };
+    deskInternals.setSnapshot(readable);
+    mock.timers.reset();
+    mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse("2026-11-20T23:24:00.000Z") });
+    const later = await loadSnapshot(false);
+    assert.equal(later.freeData!.stamps.find((x) => x.id === "cmc")!.stale, true, "old cache, readable stamp: marked stale");
+  } finally {
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+test("a restored or served snapshot whose ETF flow has gone stale scores its feed check again, with or without free data", async () => {
+  // Saved on 2026-11-20 with a fresh flow dated 2026-11-19, and the feed check scored then.
+  const savedSnap = (withFreeData: boolean): DeskSnapshot => {
+    const s = deskInternals.skeletonSnapshot();
+    const base: DeskSnapshot = {
+      ...s,
+      btc: { ...s.btc, price: 90_000 },
+      capital: { ...SAVED_CAPITAL, asOf: "2026-11-20", etfFlow: 5e8, etfFlowAsOf: "2026-11-19" },
+    };
+    if (withFreeData) {
+      // Both readings were already stale when saved, so their marks do not change later.
+      base.freeData = {
+        debt: DEBT,
+        strategyLedger: null,
+        cmc: [QUOTE],
+        cmcBtcGapPct: null,
+        stamps: [stamp("fiscal", { asOf: "2026-11-01", stale: true }), stamp("cmc", { asOf: "2026-11-20T20:00:00.000Z", stale: true })],
+      };
+    } else {
+      delete (base as Partial<DeskSnapshot>).freeData;
+    }
+    return { ...base, feedAudit: scoreFeeds(base) };
+  };
+  const capDetail = (s: DeskSnapshot) => s.feedAudit.rows.find((r) => r.id === "capital")!.detail;
+  try {
+    for (const withFreeData of [true, false]) {
+      const label = withFreeData ? "with free data" : "without free data";
+
+      // Restored while the flow is still fresh: the row keeps naming it.
+      fresh();
+      clockAt("2026-11-20T21:15:00.000Z");
+      writeLastGood(savedSnap(withFreeData));
+      deskInternals.reset();
+      deskInternals.hydrateLastGood();
+      assert.equal(capDetail(deskInternals.liveSnapshot()!), "ETF flow 500000000", "restored while fresh, " + label);
+
+      // Restored five days later: the flow is dropped, and the row must say so.
+      writeLastGood(savedSnap(withFreeData));
+      deskInternals.reset();
+      clockAt("2026-11-25T21:15:00.000Z");
+      deskInternals.hydrateLastGood();
+      const back = deskInternals.liveSnapshot()!;
+      assert.equal(back.capital.etfFlow, null, "restored five days later: flow dropped, " + label);
+      if (withFreeData) assert.equal(back.freeData!.stamps.every((x) => x.stale), true, "marks unchanged");
+      assert.equal(capDetail(back), "ETF flow n/a", "restored five days later, " + label);
+      assert.equal(capDetail(back), scoreFeeds(back).rows.find((r) => r.id === "capital")!.detail, "matches a fresh check, " + label);
+
+      // A paused desk serves the saved snapshot straight from disk.
+      writeLastGood(savedSnap(withFreeData));
+      deskInternals.reset();
+      setTapeFrozen(true);
+      try {
+        const paused = await loadSnapshot(false);
+        assert.equal(paused.capital.etfFlow, null, "paused desk: flow dropped, " + label);
+        assert.equal(capDetail(paused), "ETF flow n/a", "paused desk, saved snapshot, " + label);
+      } finally {
+        setTapeFrozen(false);
+      }
+
+      // A snapshot held in memory is served again after the flow has gone stale.
+      fresh();
+      clockAt("2026-11-20T21:15:00.000Z");
+      deskInternals.setSnapshot(savedSnap(withFreeData));
+      assert.equal(capDetail(await loadSnapshot(false)), "ETF flow 500000000", "served while fresh, " + label);
+      clockAt("2026-11-25T21:15:00.000Z");
+      deskInternals.setSnapshot(savedSnap(withFreeData));
+      const later = await loadSnapshot(false);
+      assert.equal(later.capital.etfFlow, null, "served five days later: flow dropped, " + label);
+      assert.equal(capDetail(later), "ETF flow n/a", "served five days later, " + label);
+      setTapeFrozen(true);
+      try {
+        deskInternals.setSnapshot(savedSnap(withFreeData));
+        assert.equal(capDetail(await loadSnapshot(false)), "ETF flow n/a", "paused desk, snapshot in memory, " + label);
+      } finally {
+        setTapeFrozen(false);
+      }
+    }
+  } finally {
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+test("a served or restored snapshot always carries a feed check equal to a fresh check of itself, even when neither its ETF flow nor its stale marks change", async () => {
+  const NOW = "2026-11-20T21:15:00.000Z";
+  const BOGUS: DeskSnapshot["feedAudit"] = { at: "saved", pullMs: 9, ok: 99, fail: 0, rows: [{ id: "coinbase", ok: false, detail: "saved long ago" }] };
+  const base = (): DeskSnapshot => ({ ...deskInternals.skeletonSnapshot(), btc: { ...deskInternals.skeletonSnapshot().btc, price: 90_000 } });
+  // Each case is a saved snapshot whose own data and saved feed check disagree, and the row a fresh check gives.
+  const cases: { label: string; make: () => DeskSnapshot; row: string; detail: string; ok: boolean }[] = [
+    {
+      // The saved check was scored before the flow arrived, so it says n/a. The flow is recent and stays as it is.
+      label: "recent flow, saved check says n/a",
+      make: () => ({ ...base(), capital: { ...SAVED_CAPITAL, asOf: "2026-11-20", etfFlow: 5e8, etfFlowAsOf: "2026-11-19" } }),
+      row: "capital",
+      detail: "ETF flow 500000000",
+      ok: true,
+    },
+    {
+      // The debt refresh failed, so its mark is already stale and does not change, but the saved check calls the row fine.
+      label: "failed debt refresh, saved check says fine",
+      make: () => {
+        const s = base();
+        const stamps = [stamp("fiscal", { asOf: DEBT.asOf, ok: false, stale: true }), stamp("cmc", { ok: false, stale: true, asOf: null, note: "key not set" })];
+        const freeData: FreeDataTape = { debt: DEBT, strategyLedger: null, cmc: [], cmcBtcGapPct: null, stamps };
+        const wasFine = { ...s, freeData: { ...freeData, stamps: [stamp("fiscal", { asOf: DEBT.asOf }), stamps[1]] } };
+        return { ...s, freeData, feedAudit: scoreFeeds(wasFine) };
+      },
+      row: "fiscal",
+      detail: "debt 40690769638850 as of 2026-11-18 (stale)",
+      ok: false,
+    },
+    {
+      // Nothing about the data changes at all: the saved check is simply not the check of this snapshot.
+      label: "saved check unrelated to the data",
+      make: () => ({ ...base(), feedAudit: BOGUS }),
+      row: "coinbase",
+      detail: "last 90000",
+      ok: true,
+    },
+  ];
+  const paths: { label: string; serve: (s: DeskSnapshot) => Promise<DeskSnapshot> }[] = [
+    {
+      label: "held in memory and young",
+      serve: async (s) => {
+        deskInternals.setSnapshot(s);
+        return loadSnapshot(false);
+      },
+    },
+    {
+      label: "paused desk, held in memory",
+      serve: async (s) => {
+        deskInternals.setSnapshot(s);
+        setTapeFrozen(true);
+        try {
+          return await loadSnapshot(false);
+        } finally {
+          setTapeFrozen(false);
+        }
+      },
+    },
+    {
+      label: "paused desk, saved on disk",
+      serve: async (s) => {
+        writeLastGood(s);
+        deskInternals.reset();
+        setTapeFrozen(true);
+        try {
+          return await loadSnapshot(false);
+        } finally {
+          setTapeFrozen(false);
+        }
+      },
+    },
+    {
+      label: "restored from disk",
+      serve: async (s) => {
+        writeLastGood(s);
+        deskInternals.reset();
+        deskInternals.hydrateLastGood();
+        return deskInternals.liveSnapshot()!;
+      },
+    },
+  ];
+  try {
+    for (const c of cases) {
+      fresh();
+      clockAt(NOW);
+      const saved = c.make();
+      const pick = (s: DeskSnapshot) => s.feedAudit.rows.find((r) => r.id === c.row)!;
+      // The case is real: the saved check and a fresh check of the same snapshot differ.
+      assert.notDeepEqual(saved.feedAudit, scoreFeeds(saved), "saved check differs from a fresh one: " + c.label);
+      for (const p of paths) {
+        fresh();
+        clockAt(NOW);
+        const served = await p.serve(c.make());
+        const where = c.label + ", " + p.label;
+        assert.deepEqual(served.feedAudit, scoreFeeds(served), "equals a fresh check: " + where);
+        assert.deepEqual([pick(served).ok, pick(served).detail], [c.ok, c.detail], "row " + c.row + ": " + where);
+      }
+    }
+
+    // A paused desk with nothing held in memory is a fresh check too.
+    fresh();
+    clockAt(NOW);
+    setTapeFrozen(true);
+    try {
+      const empty = await loadSnapshot(false);
+      assert.deepEqual(empty.feedAudit, scoreFeeds(empty), "paused desk, nothing held");
+    } finally {
+      setTapeFrozen(false);
+    }
+
+    // Serving does not change what is held: the next serve of the same snapshot gives the same check.
+    fresh();
+    clockAt(NOW);
+    deskInternals.setSnapshot(cases[2]!.make());
+    const first = await loadSnapshot(false);
+    const second = await loadSnapshot(false);
+    assert.deepEqual(second.feedAudit, first.feedAudit, "serving twice agrees");
+  } finally {
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+test("serving or restoring a snapshot scores its feed check without writing the audit file, logging, or adding to the recent history", async () => {
+  const { readFileSync, statSync, rmSync } = await import("node:fs");
+  const { dataPath, deskStateFile } = await import("./data-path.ts");
+  const { scoreFeedsPure, recentFeedAudits } = await import("./feed-audit.ts");
+  const auditFile = dataPath(deskStateFile("desk-feed-audit.json"));
+  const fileState = () => {
+    if (!existsSync(auditFile)) return "missing";
+    const st = statSync(auditFile);
+    return st.mtimeMs + " " + st.size + " " + readFileSync(auditFile, "utf8");
+  };
+  const NOW = "2026-11-20T21:15:00.000Z";
+  const savedSnap = (): DeskSnapshot => {
+    const s = deskInternals.skeletonSnapshot();
+    const base: DeskSnapshot = {
+      ...s,
+      btc: { ...s.btc, price: 90_000 },
+      capital: { ...SAVED_CAPITAL, asOf: "2026-11-20", etfFlow: 5e8, etfFlowAsOf: "2026-11-19" },
+    };
+    return { ...base, feedAudit: scoreFeedsPure(base) };
+  };
+  const paths: { label: string; serve: (s: DeskSnapshot) => Promise<DeskSnapshot> }[] = [
+    {
+      label: "held in memory and young",
+      serve: async (s) => {
+        deskInternals.setSnapshot(s);
+        return loadSnapshot(false);
+      },
+    },
+    {
+      label: "paused desk, held in memory",
+      serve: async (s) => {
+        deskInternals.setSnapshot(s);
+        setTapeFrozen(true);
+        try {
+          return await loadSnapshot(false);
+        } finally {
+          setTapeFrozen(false);
+        }
+      },
+    },
+    {
+      label: "paused desk, saved on disk",
+      serve: async (s) => {
+        writeLastGood(s);
+        deskInternals.reset();
+        setTapeFrozen(true);
+        try {
+          return await loadSnapshot(false);
+        } finally {
+          setTapeFrozen(false);
+        }
+      },
+    },
+    {
+      label: "restored from disk",
+      serve: async (s) => {
+        writeLastGood(s);
+        deskInternals.reset();
+        deskInternals.hydrateLastGood();
+        return deskInternals.liveSnapshot()!;
+      },
+    },
+  ];
+  const realInfo = console.info;
+  const logged: string[] = [];
+  try {
+    fresh();
+    clockAt(NOW);
+    // One recorded check, as a build makes, so the file and the history hold something to compare.
+    scoreFeeds(savedSnap());
+    assert.ok(existsSync(auditFile), "the recorded check wrote the audit file");
+    for (const p of paths) {
+      fresh();
+      clockAt(NOW);
+      // The snapshot is made before the comparison starts, because making one records a check of its own.
+      const input = savedSnap();
+      logged.length = 0;
+      console.info = (...args: unknown[]) => {
+        logged.push(args.map(String).join(" "));
+      };
+      // The audit file is deleted before each serve, so a write of any text during the serve shows up as a file that exists.
+      rmSync(auditFile, { force: true });
+      const before = { file: fileState(), history: JSON.stringify(recentFeedAudits()), count: recentFeedAudits().length };
+      assert.equal(before.file, "missing", "the audit file is gone before serving: " + p.label);
+      let served: DeskSnapshot;
+      try {
+        served = await p.serve(input);
+        // Serving again, as a later caller does.
+        if (p.label === "held in memory and young") await loadSnapshot(false);
+      } finally {
+        console.info = realInfo;
+        setTapeFrozen(false);
+      }
+      assert.deepEqual(served.feedAudit, scoreFeedsPure(served), "served check equals a fresh check: " + p.label);
+      assert.equal(fileState(), "missing", "serving writes no audit file: " + p.label);
+      assert.equal(JSON.stringify(recentFeedAudits()), before.history, "the recent history is unchanged: " + p.label);
+      assert.equal(recentFeedAudits().length, before.count, "the recent history did not grow: " + p.label);
+      assert.deepEqual(logged.filter((l) => l.startsWith("[desk-feeds]")), [], "no feed line is logged: " + p.label);
+    }
+
+    // The recording check still records: a fresh build's check writes the file, logs, and joins the history.
+    fresh();
+    clockAt(NOW);
+    rmSync(auditFile, { force: true });
+    const again = savedSnap();
+    const count = recentFeedAudits().length;
+    logged.length = 0;
+    console.info = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      scoreFeeds(again);
+    } finally {
+      console.info = realInfo;
+    }
+    assert.ok(existsSync(auditFile), "a recorded check writes the audit file");
+    assert.equal(recentFeedAudits().length, Math.min(count + 1, 12), "a recorded check joins the history");
+    assert.equal(logged.filter((l) => l.startsWith("[desk-feeds]")).length, 1, "a recorded check logs one feed line");
+
+    // A core build records its check the same way.
+    const rej = { status: "rejected", reason: new Error("deferred") } as const;
+    const built = (): DeskSnapshot => deskInternals.stitchCore(Date.now(), [], rej, rej, rej, rej, rej, rej, rej, rej, again);
+    built();
+    rmSync(auditFile, { force: true });
+    const beforeBuild = recentFeedAudits().length;
+    logged.length = 0;
+    console.info = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    let core: DeskSnapshot;
+    try {
+      core = built();
+    } finally {
+      console.info = realInfo;
+    }
+    assert.ok(existsSync(auditFile), "a core build writes the audit file");
+    assert.equal(recentFeedAudits().length, Math.min(beforeBuild + 1, 12), "a core build joins the history");
+    assert.equal(logged.filter((l) => l.startsWith("[desk-feeds]")).length, 1, "a core build logs one feed line");
+    assert.deepEqual(core.feedAudit, scoreFeedsPure(core), "the core build carries its own fresh check");
+
+    // So does the fill pass that finishes a build.
+    answer = () => new Response("", { status: 503 });
+    const filled = async () => {
+      deskInternals.setSnapshot(again);
+      await deskInternals.assembleFill(Date.now(), again);
+    };
+    await filled();
+    rmSync(auditFile, { force: true });
+    const beforeFill = recentFeedAudits().length;
+    logged.length = 0;
+    console.info = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      await filled();
+    } finally {
+      console.info = realInfo;
+    }
+    assert.ok(existsSync(auditFile), "a fill pass writes the audit file");
+    assert.ok(recentFeedAudits().length > beforeFill || beforeFill === 12, "a fill pass joins the history");
+    assert.ok(logged.filter((l) => l.startsWith("[desk-feeds]")).length >= 1, "a fill pass logs a feed line");
+  } finally {
+    console.info = realInfo;
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+// The four ways a saved snapshot reaches a caller: held in memory, held while the desk is paused,
+// read from disk while the desk is paused, and restored from disk at start.
+const servePaths: { label: string; serve: (s: DeskSnapshot) => Promise<DeskSnapshot> }[] = [
+  {
+    label: "held in memory and young",
+    serve: async (s) => {
+      deskInternals.setSnapshot(s);
+      return loadSnapshot(false);
+    },
+  },
+  {
+    label: "paused desk, held in memory",
+    serve: async (s) => {
+      deskInternals.setSnapshot(s);
+      setTapeFrozen(true);
+      try {
+        return await loadSnapshot(false);
+      } finally {
+        setTapeFrozen(false);
+      }
+    },
+  },
+  {
+    label: "paused desk, saved on disk",
+    serve: async (s) => {
+      writeLastGood(s);
+      deskInternals.reset();
+      setTapeFrozen(true);
+      try {
+        return await loadSnapshot(false);
+      } finally {
+        setTapeFrozen(false);
+      }
+    },
+  },
+  {
+    label: "restored from disk",
+    serve: async (s) => {
+      writeLastGood(s);
+      deskInternals.reset();
+      deskInternals.hydrateLastGood();
+      return deskInternals.liveSnapshot()!;
+    },
+  },
+];
+
+test("a served or restored snapshot keeps a reading fresh at exactly its age limit and marks it stale one millisecond past it", async () => {
+  const { scoreFeedsPure } = await import("./feed-audit.ts");
+  const ASOF = "2026-11-20T21:10:00.000Z";
+  // Written out here, not read from the source, so a changed limit is caught.
+  const MIN = 60_000;
+  const DAY_MS = 86_400_000;
+  const LIMIT_MS = { fiscal: 6 * DAY_MS, strategy: 21 * DAY_MS, optech: 10 * DAY_MS, cmc: 15 * MIN } as const;
+  const ids = ["fiscal", "strategy", "optech", "cmc"] as const;
+  // Saved while every reading was fresh, so every saved mark says fresh.
+  const savedSnap = (): DeskSnapshot => {
+    const s = deskInternals.skeletonSnapshot();
+    const base: DeskSnapshot = {
+      ...s,
+      btc: { ...s.btc, price: 90_000 },
+      freeData: { debt: DEBT, strategyLedger: null, cmc: [QUOTE], cmcBtcGapPct: null, stamps: ids.map((id) => stamp(id, { asOf: ASOF })) },
+    };
+    return { ...base, feedAudit: scoreFeedsPure(base) };
+  };
+  try {
+    for (const id of ids) {
+      for (const [extraMs, want] of [[0, false], [1, true]] as const) {
+        for (const p of servePaths) {
+          fresh();
+          clockAt(new Date(Date.parse(ASOF) + LIMIT_MS[id] + extraMs).toISOString());
+          const served = await p.serve(savedSnap());
+          const where = id + (extraMs === 0 ? " at its age limit" : " 1 ms past its age limit") + ": " + p.label;
+          assert.equal(served.freeData!.stamps.find((x) => x.id === id)!.stale, want, where);
+          assert.deepEqual(served.feedAudit, scoreFeedsPure(served), "served check equals a fresh check, " + where);
+        }
+      }
+    }
+  } finally {
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+test("a paused desk that reads the saved snapshot mid-build holds it with its stale marks worked out, and the next build records those marks", async () => {
+  const { readFileSync, rmSync } = await import("node:fs");
+  const { dataPath, deskStateFile } = await import("./data-path.ts");
+  const { scoreFeedsPure, recentFeedAudits } = await import("./feed-audit.ts");
+  const auditFile = dataPath(deskStateFile("desk-feed-audit.json"));
+  const cmcStale = (s: DeskSnapshot) => s.freeData!.stamps.find((x) => x.id === "cmc")!.stale;
+  const fiscalStale = (s: DeskSnapshot) => s.freeData!.stamps.find((x) => x.id === "fiscal")!.stale;
+  const cmcRowOk = (a: DeskSnapshot["feedAudit"]) => a.rows.find((r) => r.id === "cmc")!.ok;
+  const realInfo = console.info;
+  try {
+    fresh();
+    mock.timers.reset();
+    // The warm-up timer the first call starts is stubbed with the clock, so nothing is left running.
+    // An hour after the quote's own time, the quote is past its 15-minute limit; the debt is not.
+    mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse("2026-11-20T22:15:00.000Z") });
+    const s = deskInternals.skeletonSnapshot();
+    const base: DeskSnapshot = {
+      ...s,
+      btc: { ...s.btc, price: 90_000 },
+      freeData: {
+        debt: DEBT,
+        strategyLedger: null,
+        cmc: [QUOTE],
+        cmcBtcGapPct: null,
+        // Saved while both readings were fresh, so both marks and the saved check say fresh.
+        stamps: [stamp("fiscal", { asOf: DEBT.asOf }), stamp("cmc", { asOf: QUOTE.lastUpdated })],
+      },
+    };
+    const saved: DeskSnapshot = { ...base, feedAudit: scoreFeedsPure(base) };
+    assert.equal(cmcRowOk(saved.feedAudit), true, "the saved check says the quote is fine");
+    writeLastGood(saved);
+    deskInternals.reset();
+    const run = loadSnapshot(true); // the build starts, then waits on its first import
+    setTapeFrozen(true); // the desk is paused before that import comes back
+    deskInternals.reset(); // and no snapshot is held in memory, so the saved one is read
+    let served: DeskSnapshot;
+    try {
+      served = await run;
+    } finally {
+      setTapeFrozen(false);
+    }
+    assert.equal(cmcStale(served), true, "the snapshot handed out has the quote marked stale");
+
+    // What the desk now holds is the snapshot with its marks worked out, not the saved one.
+    const held = deskInternals.liveSnapshot()!;
+    assert.equal(cmcStale(held), true, "the held snapshot has the quote marked stale");
+    assert.equal(fiscalStale(held), false, "the held snapshot keeps the debt fresh");
+    assert.equal(cmcRowOk(held.feedAudit), false, "the held snapshot's check says the quote is stale");
+    assert.deepEqual(held.feedAudit, scoreFeedsPure(held), "the held check equals a fresh check of the held snapshot");
+
+    // The desk is unpaused and the next build starts from the held snapshot: the check it records
+    // carries the stale mark, in the history, in the audit file and in the snapshot it returns.
+    const rej = { status: "rejected", reason: new Error("deferred") } as const;
+    rmSync(auditFile, { force: true });
+    console.info = () => undefined;
+    let core: DeskSnapshot;
+    try {
+      core = deskInternals.stitchCore(Date.now(), [], rej, rej, rej, rej, rej, rej, rej, rej, held);
+    } finally {
+      console.info = realInfo;
+    }
+    assert.equal(cmcStale(core), true, "the next build carries the quote marked stale");
+    assert.equal(cmcRowOk(core.feedAudit), false, "the next build's check says the quote is stale");
+    assert.deepEqual(recentFeedAudits()[0], core.feedAudit, "the recorded history entry is that check");
+    const file = JSON.parse(readFileSync(auditFile, "utf8")) as { latest: DeskSnapshot["feedAudit"] };
+    assert.equal(cmcRowOk(file.latest), false, "the recorded audit file says the quote is stale");
+  } finally {
+    console.info = realInfo;
+    setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+// The limits again, written out here and not read from the source, so a changed limit is caught.
+const LIMIT_MS_BY_ID = { fiscal: 6 * 86_400_000, strategy: 21 * 86_400_000, optech: 10 * 86_400_000, cmc: 15 * 60_000 } as const;
+const { scoreFeedsPure } = await import("./feed-audit.ts");
+const LIMIT_IDS = ["fiscal", "strategy", "optech", "cmc"] as const;
+const LIMIT_ASOF = "2026-11-20T21:10:00.000Z";
+// Saved while every reading was fresh, so every saved mark and the saved check say fresh.
+function snapshotSavedFresh(): DeskSnapshot {
+  const s = deskInternals.skeletonSnapshot();
+  const base: DeskSnapshot = {
+    ...s,
+    btc: { ...s.btc, price: 90_000 },
+    freeData: { debt: DEBT, strategyLedger: null, cmc: [QUOTE], cmcBtcGapPct: null, stamps: LIMIT_IDS.map((id) => stamp(id, { asOf: LIMIT_ASOF })) },
+  };
+  return { ...base, feedAudit: scoreFeedsPure(base) };
+}
+
+test("a caller that waits on a build and gets the held snapshot back sees a reading fresh at exactly its age limit and stale one millisecond past it", async () => {
+  const SNAP_FRESH = 5 * 60_000; // a held snapshot older than this makes the caller wait on a build
+  const WAIT = 400; // how long a caller with a held snapshot waits on the build
+  try {
+    for (const id of LIMIT_IDS) {
+      for (const [extraMs, want] of [[0, false], [1, true]] as const) {
+        const where = id + (extraMs === 0 ? " at its age limit" : " 1 ms past its age limit");
+        fresh();
+        // The build never gets an answer, so the caller is handed the held snapshot when its wait ends.
+        answer = () => new Promise<Response>(() => undefined);
+        const target = Date.parse(LIMIT_ASOF) + LIMIT_MS_BY_ID[id] + extraMs;
+        mock.timers.reset();
+        mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: target - WAIT - SNAP_FRESH - 1 });
+        const held = snapshotSavedFresh();
+        deskInternals.setSnapshot(held);
+        mock.timers.tick(SNAP_FRESH + 1); // the held snapshot is now older than a fresh one may be
+        const call = loadSnapshot(false);
+        await new Promise((r) => setImmediate(r)); // the build has started and is waiting
+        mock.timers.tick(WAIT); // the caller's wait ends, and the clock reads exactly the target
+        assert.equal(Date.now(), target, "the clock reads the target when the wait ends, " + where);
+        const served = await call;
+        assert.equal(deskInternals.liveSnapshot(), held, "the caller got the held snapshot, not a new build, " + where);
+        assert.equal(served.freeData!.stamps.find((x) => x.id === id)!.stale, want, where);
+        assert.deepEqual(served.feedAudit, scoreFeedsPure(served), "served check equals a fresh check, " + where);
+      }
+    }
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a paused desk that reads the saved snapshot mid-build holds a reading fresh at exactly its age limit and stale one millisecond past it, and records that check", async () => {
+  const { readFileSync, rmSync } = await import("node:fs");
+  const { dataPath, deskStateFile } = await import("./data-path.ts");
+  const { recentFeedAudits } = await import("./feed-audit.ts");
+  const auditFile = dataPath(deskStateFile("desk-feed-audit.json"));
+  const realInfo = console.info;
+  const rowOk = (a: DeskSnapshot["feedAudit"], id: string) => a.rows.find((r) => r.id === id)!.ok;
+  const staleOf = (s: DeskSnapshot, id: string) => s.freeData!.stamps.find((x) => x.id === id)!.stale;
+  try {
+    for (const id of LIMIT_IDS) {
+      for (const [extraMs, want] of [[0, false], [1, true]] as const) {
+        const where = id + (extraMs === 0 ? " at its age limit" : " 1 ms past its age limit");
+        fresh();
+        mock.timers.reset();
+        // The warm-up timer the first call starts is stubbed with the clock, so nothing is left running.
+        mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse(LIMIT_ASOF) + LIMIT_MS_BY_ID[id] + extraMs });
+        writeLastGood(snapshotSavedFresh());
+        deskInternals.reset();
+        const run = loadSnapshot(true); // the build starts, then waits on its first import
+        setTapeFrozen(true); // the desk is paused before that import comes back
+        deskInternals.reset(); // and no snapshot is held in memory, so the saved one is read
+        let served: DeskSnapshot;
+        try {
+          served = await run;
+        } finally {
+          setTapeFrozen(false);
+        }
+        assert.equal(staleOf(served, id), want, "the snapshot handed out, " + where);
+        // What the desk now holds is the snapshot with its marks worked out, not the saved one.
+        const held = deskInternals.liveSnapshot()!;
+        assert.equal(staleOf(held, id), want, "the held snapshot, " + where);
+        assert.deepEqual(held.feedAudit, scoreFeedsPure(held), "the held check equals a fresh check of the held snapshot, " + where);
+        for (const row of ["fiscal", "cmc"] as const) assert.equal(rowOk(held.feedAudit, row), !staleOf(held, row), "the held check row " + row + ", " + where);
+
+        // The next build starts from the held snapshot and records the same marks.
+        const rej = { status: "rejected", reason: new Error("deferred") } as const;
+        rmSync(auditFile, { force: true });
+        console.info = () => undefined;
+        let core: DeskSnapshot;
+        try {
+          core = deskInternals.stitchCore(Date.now(), [], rej, rej, rej, rej, rej, rej, rej, rej, held);
+        } finally {
+          console.info = realInfo;
+        }
+        assert.equal(staleOf(core, id), want, "the next build, " + where);
+        assert.deepEqual(recentFeedAudits()[0], core.feedAudit, "the recorded history entry is the next build's check, " + where);
+        const file = JSON.parse(readFileSync(auditFile, "utf8")) as { latest: DeskSnapshot["feedAudit"] };
+        for (const row of ["fiscal", "cmc"] as const) assert.equal(rowOk(file.latest, row), !staleOf(core, row), "the recorded audit file row " + row + ", " + where);
+      }
+    }
+  } finally {
+    console.info = realInfo;
+    setTapeFrozen(false);
     mock.timers.reset();
   }
 });

@@ -272,24 +272,41 @@ test("ETF flow check: a flow is read only when it is a sane number with a strict
     asOf: null, source: "s", bars: [], dats: [], etfs: [], etfFlow: 5e8, etfFlowAsOf: "2026-11-19", ...over,
   });
   const day19 = Date.parse("2026-11-19T00:00:00Z");
-  // Age: four days is the last fresh moment, one millisecond later is stale.
-  assert.equal(usableEtfFlow(tape({}), day19 + MAX_AGE_MS.etfFlow), 5e8, "exactly four days old is still read");
-  assert.equal(usableEtfFlow(tape({}), day19 + MAX_AGE_MS.etfFlow + 1), null, "one millisecond past four days is not");
+  // Age: four days is the last fresh moment, one millisecond later is stale. The limit is written out
+  // here, not read from MAX_AGE_MS, so raising it to five days fails this test.
+  assert.equal(MAX_AGE_MS.etfFlow, 4 * DAY, "the flow age limit is four days");
+  assert.equal(usableEtfFlow(tape({}), day19 + 4 * DAY), 5e8, "exactly four days old is still read");
+  assert.equal(usableEtfFlow(tape({}), day19 + 4 * DAY + 1), null, "one millisecond past four days is not");
+  assert.equal(usableEtfFlow(tape({}), day19 + 4 * DAY + DAY / 2), null, "four and a half days old is not read");
+  assert.equal(usableEtfFlow(tape({}), day19 + 5 * DAY), null, "five days old is not read");
   assert.equal(usableEtfFlow(tape({}), day19 - DAY), 5e8, "a date up to one day ahead is allowed");
   assert.equal(usableEtfFlow(tape({}), day19 - DAY - 1), null, "a date more than a day ahead is not trusted");
   // The flow's own date decides, never the tape's general date.
   const NOW = day19 + 10 * DAY;
   assert.equal(usableEtfFlow(tape({ asOf: "2026-11-29" }), NOW), null, "a fresh tape date does not keep an old flow alive");
   assert.equal(usableEtfFlow(tape({ etfFlowAsOf: "2026-11-29", asOf: null }), NOW), 5e8, "the flow date alone is enough");
-  // A tape saved before the flow had its own date falls back to the tape date.
+  // A tape saved before the flow had its own date has no date for the flow, so the flow gets no vote,
+  // whatever the tape's general date says and however recent it is.
   const legacy = { ...tape({ asOf: "2026-11-19" }) } as Partial<CapitalTape>;
   delete legacy.etfFlowAsOf;
-  assert.equal(usableEtfFlow(legacy as CapitalTape, day19 + DAY), 5e8);
+  assert.equal(usableEtfFlow(legacy as CapitalTape, day19 + DAY), null, "an undated legacy flow has no vote, even on a fresh tape date");
+  assert.equal(usableEtfFlow(legacy as CapitalTape, day19), null, "not even on the tape's own day");
   assert.equal(usableEtfFlow(legacy as CapitalTape, NOW), null);
+  // An old flow saved by the old merge, under a tape date that was kept fresh, is not read as new.
+  const oldFlowFreshTape = { ...tape({ asOf: "2026-12-14", etfFlow: 7e8 }) } as Partial<CapitalTape>;
+  delete oldFlowFreshTape.etfFlowAsOf;
+  const dec14 = Date.parse("2026-12-14T12:00:00Z");
+  assert.equal(usableEtfFlow(oldFlowFreshTape as CapitalTape, dec14), null, "an undated flow is not re-dated by the tape date");
+  assert.equal(vetCapital(oldFlowFreshTape as CapitalTape, dec14).etfFlowAsOf, null, "and it is not given a date");
   // Numbers: zero is a reading, bad numbers and huge sizes are not.
   assert.equal(usableEtfFlow(tape({ etfFlow: 0 }), day19 + DAY), 0, "a real zero stays zero");
   assert.equal(usableEtfFlow(tape({ etfFlow: -9e8 }), day19 + DAY), -9e8);
   assert.equal(usableEtfFlow(tape({ etfFlow: ETF_FLOW_MAX_ABS }), day19 + DAY), ETF_FLOW_MAX_ABS, "the size limit itself is allowed");
+  assert.equal(ETF_FLOW_MAX_ABS, 5e10, "the size limit is fifty billion");
+  assert.equal(usableEtfFlow(tape({ etfFlow: 5e10 }), day19 + DAY), 5e10, "exactly 5e10 is read");
+  assert.equal(usableEtfFlow(tape({ etfFlow: -5e10 }), day19 + DAY), -5e10, "exactly -5e10 is read");
+  assert.equal(usableEtfFlow(tape({ etfFlow: 5e10 + 1 }), day19 + DAY), null, "5e10 plus one is not");
+  assert.equal(usableEtfFlow(tape({ etfFlow: -(5e10 + 1) }), day19 + DAY), null, "minus 5e10 minus one is not");
   for (const bad of [Number.NaN, Infinity, -Infinity, 1e18, -1e18, ETF_FLOW_MAX_ABS + 1]) {
     assert.equal(usableEtfFlow(tape({ etfFlow: bad }), day19 + DAY), null, "flow " + bad);
   }
@@ -300,7 +317,16 @@ test("ETF flow check: a flow is read only when it is a sane number with a strict
   assert.equal(dated("2026-11-19"), 5e8);
   assert.equal(dated("2026-11-19T12:00:00Z"), 5e8);
   assert.equal(dated("2026-11-19T12:00:00.500+00:00"), 5e8);
-  for (const bad of [null, "", "soon", "2026-02-31", "2026-13-01", "2026-11-31", "2026-00-10", "2026-11-19T12:00:00", "2026-11-19T12:00", "2026-11-19 12:00:00Z", "2026-11-19T25:00:00Z", "2026-11-19T24:00:00Z", "2026-11-19T12:61:00Z", "2026-11-19T12:00:00+25:00", "11/19/2026", "20261119"]) {
+  // Zones west of UTC (a minus sign) are read too, and the offset is applied in the right direction.
+  assert.equal(dated("2026-11-19T12:00:00-05:00"), 5e8, "a time west of UTC is read");
+  assert.equal(dated("2026-11-19T12:00:00.250-08:00"), 5e8, "with fractions too");
+  assert.equal(dated("2026-11-19T12:00:00-00:00"), 5e8, "a minus zero offset is UTC");
+  const west = (d: string, at: number) => usableEtfFlow(tape({ etfFlowAsOf: d }), at);
+  const westStart = Date.parse("2026-11-16T01:00:00Z"); // 2026-11-15 20:00 at -05:00
+  assert.equal(west("2026-11-15T20:00:00-05:00", westStart + 4 * DAY), 5e8, "20:00 at -05:00 is 01:00 UTC the next day: four days later is fresh");
+  assert.equal(west("2026-11-15T20:00:00-05:00", westStart + 4 * DAY + 1), null, "and one millisecond later is stale");
+  assert.equal(west("2026-11-15T20:00:00+05:00", westStart + 4 * DAY), null, "the same clock time east of UTC is a different, older moment");
+  for (const bad of [null, "", "soon", "2026-02-31", "2026-13-01", "2026-11-31", "2026-00-10", "2026-11-19T12:00:00", "2026-11-19T12:00", "2026-11-19 12:00:00Z", "2026-11-19T25:00:00Z", "2026-11-19T24:00:00Z", "2026-11-19T12:61:00Z", "2026-11-19T12:00:00+25:00", "2026-11-19T12:00:00-25:00", "2026-11-19T12:00:00-05:60", "11/19/2026", "20261119"]) {
     assert.equal(dated(bad), null, "date " + bad);
   }
   // Rolled forward, 02-31 would be March 3rd and look fresh on March 3rd.
@@ -327,6 +353,12 @@ test("ETF flow check: the merge nulls an old flow whichever side carries it, and
   // A new pull with a fresh flow but no date of its own is not trusted.
   const undated = mergeCapital(old, { ...none, etfFlow: -3e8 }, NOW);
   assert.deepEqual([undated.etfFlow, undated.etfFlowAsOf], [null, null]);
+  // A saved tape from before the flow had its own date keeps an old flow under a fresh tape date. It has no vote.
+  const legacySaved = { ...old, asOf: "2026-11-20" } as Partial<CapitalTape>;
+  delete legacySaved.etfFlowAsOf;
+  for (const side of [mergeCapital(legacySaved as CapitalTape, none, NOW), mergeCapital(none, legacySaved as CapitalTape, NOW), mergeCapital(legacySaved as CapitalTape, { ...none, asOf: "2026-11-20" }, NOW), vetCapital(legacySaved as CapitalTape, NOW)]) {
+    assert.deepEqual([side.etfFlow, side.etfFlowAsOf], [null, null], "a legacy undated flow is dropped");
+  }
   // A refresh that updates only the tape date cannot keep an old flow alive.
   const dateOnly = mergeCapital(old, { ...none, asOf: "2026-11-20" }, NOW);
   assert.deepEqual([dateOnly.asOf, dateOnly.etfFlow, dateOnly.etfFlowAsOf], ["2026-11-20", null, null]);

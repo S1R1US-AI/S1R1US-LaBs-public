@@ -142,14 +142,15 @@ export async function guardedFetch(raw: string, init?: RequestInit): Promise<Res
   const loc = res.headers.get("location");
   if (!loc) return res;
   const next = assertOutbound(new URL(loc, first).toString());
-  // A different host must not inherit caller headers (API keys, cookies, Authorization).
-  const hop = next.hostname.toLowerCase() === first.hostname.toLowerCase() ? init : stripCallerHeaders(init);
+  // A different origin (scheme, host or port) must not inherit caller headers (API keys, cookies, Authorization).
+  const hop = next.origin === first.origin ? init : stripCallerHeaders(init);
   return fetch(next.toString(), { ...hop, redirect: "error" });
 }
 
+/** The caller's request without its headers or body, for a hop to another origin. */
 function stripCallerHeaders(init?: RequestInit): RequestInit | undefined {
   if (!init) return init;
-  const { headers: _headers, ...rest } = init;
+  const { headers: _headers, body: _body, ...rest } = init;
   return rest;
 }
 

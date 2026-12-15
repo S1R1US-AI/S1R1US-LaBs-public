@@ -354,9 +354,13 @@ export function yahooFallbackSymbols(missing: readonly string[]): string[] {
   return missing.slice(0, YAHOO_FALLBACK_MAX);
 }
 
-/** The date a capital tape's ETF flow belongs to. Tapes saved before etfFlowAsOf existed used asOf. */
+/**
+ * The date a capital tape's ETF flow belongs to: its own etfFlowAsOf and nothing else. A tape saved
+ * before that date existed has none, so its flow is undated and gets no vote; the tape's general date
+ * can say nothing about how old the flow is.
+ */
 function etfFlowDate(c: CapitalTape): string | null {
-  return c.etfFlowAsOf !== undefined ? c.etfFlowAsOf : (c.asOf ?? null);
+  return c.etfFlowAsOf ?? null;
 }
 
 /**
@@ -435,6 +439,23 @@ export function debtTile(fd: FreeDataTape | undefined | null): { label: string; 
     tone: status.stale ? "text-muted" : "text-y30",
     stale: status.stale,
   };
+}
+
+/**
+ * The free-source stamps with their stale marks worked out again from each stamp's own timestamp and
+ * the current time. A saved or cached snapshot keeps the marks from when it was built, so a reading
+ * that was fresh then can be old by the time it is restored or served. A stamp whose refresh failed
+ * stays stale. Returns the same tape when no mark changes.
+ */
+export function restampFreeData(fd: FreeDataTape, now: number): FreeDataTape {
+  let changed = false;
+  const stamps = fd.stamps.map((s) => {
+    const stale = !s.ok || isStale(s.asOf, now, MAX_AGE_MS[s.id]);
+    if (stale === s.stale) return s;
+    changed = true;
+    return { ...s, stale };
+  });
+  return changed ? { ...fd, stamps } : fd;
 }
 
 /** Debt panel reading: marked stale when the fiscal stamp is missing or stale. */

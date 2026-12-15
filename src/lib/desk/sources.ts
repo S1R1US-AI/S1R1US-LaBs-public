@@ -1,7 +1,7 @@
 import { atrLast, bbPercentB, candlesToClosesOldestFirst, depthHeatmap, emaLast, liqHeatmap, macdLast, mergeHourly, rsiMean, rsiWilder, smaLast, volumeAvg24h, volumeRatio } from "./indicators";
 import { BTC_REGIONS, GOLD_BANKS, GOLD_REGIONS } from "./gold-sovereign";
 import { buildSlowCapital } from "./slow-capital";
-import { scoreFeeds } from "./feed-audit";
+import { scoreFeeds, scoreFeedsPure } from "./feed-audit";
 import { recordDeskFails } from "./error-log";
 import { FILING_CIKS, GOLD_TICKERS, MACRO_QUOTES, MAG7_TICKERS, PROXY_QUOTES, SILVER_TICKERS } from "./proxy-book";
 import { DESK_POLL_MS } from "./poll";
@@ -35,6 +35,7 @@ import {
   yahooFallbackSymbols,
   mergeCapital,
   vetCapital,
+  restampFreeData,
 } from "./free-sources";
 import type { FreeDataTape, FreeSourceStamp } from "./types";
 import type { AsiaTape, AsiaVenue, BtcHolder, Candle, CapitalTape, DatHolding, DeskSnapshot, EmRegion, EmTape, EmVenue, Filing, Flow, GoldBtcTape, HashRegion, Headline, HoldersTape, LeverageVenue, MacroTape, MetalHolding, Quote, RateSeries, StableYield, StrategyProduct, StrategyTape, WhalePrint } from "./types";
@@ -2527,11 +2528,31 @@ function skeletonSnapshot(): DeskSnapshot {
   );
 }
 
-/** A saved snapshot never hands an unusable ETF flow on: it goes through the same check as a merge. */
+/**
+ * A saved snapshot never hands an unusable ETF flow on: it goes through the same check as a merge.
+ * Its free-source stale marks are worked out again from their timestamps for the current time.
+ */
 function vetSnap(snap: DeskSnapshot): DeskSnapshot {
-  if (!snap.capital) return snap;
-  const capital = vetCapital(snap.capital);
-  return capital === snap.capital ? snap : { ...snap, capital };
+  return servedSnap(snap);
+}
+
+/**
+ * A snapshot on its way to a caller gets its ETF flow and its free-source stale marks checked again
+ * for now, and its feed check is always scored again from the result. So what a caller reads equals a
+ * fresh check of the snapshot it gets, whether or not the flow or the marks changed: a flow that has
+ * since gone stale is no longer named in the capital row, and a saved check never outlives its data.
+ */
+function servedSnap(snap: DeskSnapshot): DeskSnapshot {
+  let next = snap;
+  if (next.capital) {
+    const capital = vetCapital(next.capital);
+    if (capital !== next.capital) next = { ...next, capital };
+  }
+  if (next.freeData) {
+    const freeData = restampFreeData(next.freeData, Date.now());
+    if (freeData !== next.freeData) next = { ...next, freeData };
+  }
+  return { ...next, feedAudit: scoreFeedsPure(next) };
 }
 
 function hydrateLastGood() {
@@ -2565,9 +2586,9 @@ export async function loadSnapshot(force: boolean): Promise<DeskSnapshot> {
   const now = Date.now();
   const cached = snapCache?.value;
   const age = cached ? now - (snapCache!.at ?? 0) : Infinity;
-  if (isTapeFrozen() && cached) return cached;
-  if (!force && cached && age < SNAP_FRESH_MS) return cached;
-  if (isTapeFrozen()) return cached ?? skeletonSnapshot();
+  if (isTapeFrozen() && cached) return servedSnap(cached);
+  if (!force && cached && age < SNAP_FRESH_MS) return servedSnap(cached);
+  if (isTapeFrozen()) return cached ? servedSnap(cached) : skeletonSnapshot();
   const pendingAge = snapCache?.pendingAt != null ? now - snapCache.pendingAt : Infinity;
   if (snapCache?.pending && pendingAge > CORE_MS + 400) {
     resetSlots();
@@ -2577,12 +2598,14 @@ export async function loadSnapshot(force: boolean): Promise<DeskSnapshot> {
   const pending = snapCache?.pending ?? startBuild();
   const wait = !cached || force ? CORE_MS : 400;
   try {
-    return await Promise.race([
-      pending,
-      sleepMs(wait).then(() => snapCache?.value ?? skeletonSnapshot()),
-    ]);
+    return servedSnap(
+      await Promise.race([
+        pending,
+        sleepMs(wait).then(() => snapCache?.value ?? skeletonSnapshot()),
+      ]),
+    );
   } catch {
-    return snapCache?.value ?? skeletonSnapshot();
+    return servedSnap(snapCache?.value ?? skeletonSnapshot());
   }
 }
 
@@ -2923,7 +2946,9 @@ async function buildSnapshot(): Promise<DeskSnapshot> {
     /* preview */
   }
   if (isTapeFrozen()) {
-    return snapCache?.value ?? readLastGood()?.snap ?? skeletonSnapshot();
+    if (snapCache?.value) return snapCache.value;
+    const saved = readLastGood()?.snap;
+    return saved ? vetSnap(saved) : servedSnap(skeletonSnapshot());
   }
   resetCycleStats();
   const t0 = Date.now();

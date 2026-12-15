@@ -11,7 +11,11 @@ function row(id: string, ok: boolean, detail: string): FeedAuditRow {
   return { id, ok, detail };
 }
 
-export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
+/**
+ * The feed check of a snapshot, worked out from the snapshot alone. It writes no file, logs nothing
+ * and adds nothing to the recent history, so it can score a snapshot again each time it is served.
+ */
+export function scoreFeedsPure(snap: DeskSnapshot): FeedAudit {
   const err = (id: string) => snap.errors.find((e) => e.toLowerCase().startsWith(id.toLowerCase()));
   const rows: FeedAuditRow[] = DATA_FEEDS.map((f) => {
     const fail = err(f.id);
@@ -86,13 +90,21 @@ export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
   rows.push(row("gold-btc", goldOk, goldOk ? `${snap.goldBtc.ozPerBtc?.toFixed(1)} oz` : "missing"));
   const ok = rows.filter((r) => r.ok).length;
   const fail = rows.length - ok;
-  const audit: FeedAudit = {
+  return {
     at: snap.fetchedAt,
     pullMs: snap.pullMs,
     ok,
     fail,
     rows,
   };
+}
+
+/**
+ * The feed check of a freshly built snapshot. It records the result: the recent history keeps it,
+ * the audit file is written, and one line is logged.
+ */
+export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
+  const audit = scoreFeedsPure(snap);
   RING.unshift(audit);
   if (RING.length > RING_MAX) RING.length = RING_MAX;
   if (typeof window === "undefined") {
@@ -103,7 +115,7 @@ export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
     }
   }
   console.info(
-    `[desk-feeds] ${audit.at} ${audit.pullMs}ms ok=${ok} fail=${fail}${fail ? ` · ${rows.filter((r) => !r.ok).map((r) => r.id).join(",")}` : ""}`,
+    `[desk-feeds] ${audit.at} ${audit.pullMs}ms ok=${audit.ok} fail=${audit.fail}${audit.fail ? ` · ${audit.rows.filter((r) => !r.ok).map((r) => r.id).join(",")}` : ""}`,
   );
   return audit;
 }

@@ -70,7 +70,13 @@ test("the rates panel shows the debt tile exactly as the tested helper describes
       assert.ok(html.includes(">" + escape(tile.label) + "<"), "label: " + tile.label);
       assert.ok(html.includes(">" + escape(tile.value) + "<"), "value: " + tile.value);
       assert.ok(html.includes(">" + escape(tile.hint) + "<"), "hint: " + tile.hint);
-      assert.match(html, new RegExp('class="[^"]*\\b' + tile.tone + '\\b[^"]*">' + tile.value.replace(/[$.]/g, "\\$&") + "<"), "tone " + tile.tone);
+      // Compared as plain text, with no pattern built from the value: the element holding the value carries the tone class.
+      const at = html.indexOf(">" + escape(tile.value) + "<");
+      assert.ok(at >= 0, "value: " + tile.value);
+      const tag = html.slice(html.lastIndexOf("<", at), at);
+      const clsAt = tag.indexOf(` class="`);
+      const cls = clsAt < 0 ? "" : tag.slice(clsAt + 8, tag.indexOf(`"`, clsAt + 8));
+      assert.ok(cls.split(" ").includes(tile.tone), "tone " + tile.tone + " on " + tag);
     }
     const fresh = page(free());
     assert.ok(fresh.includes(">$40.69T<") && fresh.includes("text-y30"), "a fresh reading reads yellow");
