@@ -1395,7 +1395,9 @@ test("a paused desk that reads the saved snapshot mid-build holds it with its st
 
 // The limits again, written out here and not read from the source, so a changed limit is caught.
 const LIMIT_MS_BY_ID = { fiscal: 6 * 86_400_000, strategy: 21 * 86_400_000, optech: 10 * 86_400_000, cmc: 15 * 60_000 } as const;
-const { scoreFeedsPure } = await import("./feed-audit.ts");
+// Loaded inside each test below, not here: a top-level await placed after earlier tests
+// leaves a test that runs alone with a name filter pending when the run forces an exit.
+let scoreFeedsPure: typeof import("./feed-audit.ts").scoreFeedsPure;
 const LIMIT_IDS = ["fiscal", "strategy", "optech", "cmc"] as const;
 const LIMIT_ASOF = "2026-11-20T21:10:00.000Z";
 // Saved while every reading was fresh, so every saved mark and the saved check say fresh.
@@ -1410,6 +1412,7 @@ function snapshotSavedFresh(): DeskSnapshot {
 }
 
 test("a caller that waits on a build and gets the held snapshot back sees a reading fresh at exactly its age limit and stale one millisecond past it", async () => {
+  ({ scoreFeedsPure } = await import("./feed-audit.ts"));
   const SNAP_FRESH = 5 * 60_000; // a held snapshot older than this makes the caller wait on a build
   const WAIT = 400; // how long a caller with a held snapshot waits on the build
   try {
@@ -1441,6 +1444,7 @@ test("a caller that waits on a build and gets the held snapshot back sees a read
 });
 
 test("a paused desk that reads the saved snapshot mid-build holds a reading fresh at exactly its age limit and stale one millisecond past it, and records that check", async () => {
+  ({ scoreFeedsPure } = await import("./feed-audit.ts"));
   const { readFileSync, rmSync } = await import("node:fs");
   const { dataPath, deskStateFile } = await import("./data-path.ts");
   const { recentFeedAudits } = await import("./feed-audit.ts");
@@ -1493,6 +1497,57 @@ test("a paused desk that reads the saved snapshot mid-build holds a reading fres
   } finally {
     console.info = realInfo;
     setTapeFrozen(false);
+    mock.timers.reset();
+  }
+});
+
+test("when the first check of a held snapshot fails once and the fallback checks it again, a reading is fresh at exactly its age limit and stale one millisecond past it", async () => {
+  ({ scoreFeedsPure } = await import("./feed-audit.ts"));
+  const SNAP_FRESH = 5 * 60_000; // a held snapshot older than this makes the caller wait on a build
+  const WAIT = 400; // how long a caller with a held snapshot waits on the build
+  try {
+    for (const id of LIMIT_IDS) {
+      for (const [extraMs, want] of [[0, false], [1, true]] as const) {
+        const where = id + (extraMs === 0 ? " at its age limit" : " 1 ms past its age limit");
+        fresh();
+        // The build never gets an answer, so the caller is handed the held snapshot when its wait ends.
+        answer = () => new Promise<Response>(() => undefined);
+        const target = Date.parse(LIMIT_ASOF) + LIMIT_MS_BY_ID[id] + extraMs;
+        mock.timers.reset();
+        mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: target - WAIT - SNAP_FRESH - 1 });
+        const held = snapshotSavedFresh();
+        // The stamp reads fine until armed, then its first read throws and every later read is fine again.
+        const st = held.freeData!.stamps.find((x) => x.id === id)!;
+        const okValue = st.ok;
+        let armed = false;
+        let threw = 0;
+        Object.defineProperty(st, "ok", {
+          configurable: true,
+          enumerable: true,
+          get() {
+            if (armed) {
+              armed = false;
+              threw += 1;
+              throw new Error("stamp read failed once");
+            }
+            return okValue;
+          },
+        });
+        deskInternals.setSnapshot(held);
+        mock.timers.tick(SNAP_FRESH + 1); // the held snapshot is now older than a fresh one may be
+        armed = true;
+        const call = loadSnapshot(false);
+        await new Promise((r) => setImmediate(r)); // the build has started and is waiting
+        mock.timers.tick(WAIT); // the caller's wait ends, and the clock reads exactly the target
+        assert.equal(Date.now(), target, "the clock reads the target when the wait ends, " + where);
+        const served = await call;
+        assert.equal(threw, 1, "the first check threw once, so the fallback checked it again, " + where);
+        assert.equal(deskInternals.liveSnapshot(), held, "the caller got the held snapshot, not a new build, " + where);
+        assert.equal(served.freeData!.stamps.find((x) => x.id === id)!.stale, want, where);
+        assert.deepEqual(served.feedAudit, scoreFeedsPure(served), "served check equals a fresh check, " + where);
+      }
+    }
+  } finally {
     mock.timers.reset();
   }
 });
