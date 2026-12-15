@@ -16,9 +16,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DESK_STATE_DIR_NAME,
   dataDirSetting,
@@ -46,7 +46,7 @@ const saved = {
   DESK_TEST_DATA_DIR: process.env.DESK_TEST_DATA_DIR,
 };
 const fakeData = "/srv/fake-desk-data";
-const fallback = (name: string) => join(tmpdir(), DESK_STATE_DIR_NAME, name);
+const fallback = (name: string) => deskStateFile(name);
 const SHARED = [`${fakeData}/board-wager.json`, fallback("board-wager.json")];
 
 function setEnv(nodeEnv: string | undefined, dir: string | undefined) {
@@ -305,5 +305,45 @@ describe("planted temp files do not override desk state", () => {
 
   it("control: the same rows in a safe state folder are read, so the checks above are meaningful", () => {
     runChild("control", false);
+  });
+});
+
+describe("private fallback state folder", () => {
+  it("is a fresh, unique folder inside a private 0700 folder made for this process", () => {
+    const dir = deskStateDir();
+    const parent = dirname(dir);
+    assert.equal(basename(dir), DESK_STATE_DIR_NAME);
+    assert.notEqual(dir, join(tmpdir(), DESK_STATE_DIR_NAME), "not the fixed, guessable temp path");
+    assert.equal(dirname(parent), tmpdir().replace(/\/+$/, ""));
+    assert.ok(basename(parent).startsWith(`${DESK_STATE_DIR_NAME}-`), "parent is made by mkdtempSync");
+    assert.ok(basename(parent).length > DESK_STATE_DIR_NAME.length + 1, "parent name has a random suffix");
+    const st = lstatSync(parent);
+    assert.equal(st.isSymbolicLink(), false);
+    assert.equal(st.isDirectory(), true);
+    assert.equal(st.mode & 0o777, 0o700, "the process folder is private");
+    if (typeof process.getuid === "function") assert.equal(st.uid, process.getuid());
+    assert.equal(deskStateDir(), dir, "the same process reuses its one folder");
+    assert.equal(deskStateFile("desk-feed-audit.json"), join(dir, "desk-feed-audit.json"));
+
+    // Another process gets its own folder, never this one.
+    const made = mkdtempSync(join(tmpdir(), "desk-state-other-"));
+    try {
+      const script = `const m = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL("./data-path.ts", import.meta.url))).href)}); process.stdout.write(m.deskStateDir());`;
+      const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "production", TMPDIR: made };
+      delete env.DESK_TEST_DATA_DIR;
+      const res = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+        encoding: "utf8",
+        timeout: 60_000,
+        env,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      const other = res.stdout.trim();
+      assert.notEqual(other, dir, "a second process gets a different folder");
+      assert.notEqual(dirname(other), parent, "a second process gets a different private parent");
+      assert.equal(basename(other), DESK_STATE_DIR_NAME);
+      assert.equal(lstatSync(dirname(other)).mode & 0o777, 0o700);
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
   });
 });

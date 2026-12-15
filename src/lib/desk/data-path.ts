@@ -13,6 +13,7 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   renameSync,
@@ -89,9 +90,17 @@ function storeFileName(name: string): string {
   return base;
 }
 
-/** Absolute path of the private fallback state directory (not created yet). */
+let processStateDir: string | undefined;
+
+/**
+ * Absolute path of the private fallback state directory (not created yet).
+ * It sits inside one fresh folder that mkdtempSync makes for this process, so the name cannot be
+ * guessed or planted ahead of time by another user of the temp dir. The folder is made once and
+ * reused, and the state directory inside it keeps its own safety checks.
+ */
 export function deskStateDir(): string {
-  return join(tmpdir(), DESK_STATE_DIR_NAME);
+  processStateDir ??= join(mkdtempSync(join(tmpdir(), `${DESK_STATE_DIR_NAME}-`)), DESK_STATE_DIR_NAME);
+  return processStateDir;
 }
 
 /** Private fallback copy of one desk file, inside the state directory. */

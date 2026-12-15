@@ -140,8 +140,8 @@ async function scenarioDurable(tmp: string) {
 }
 
 async function scenarioNoDurable(kind: string, tmp: string) {
-  const { DESK_STATE_DIR_NAME } = await import("./data-path.ts");
-  const stateDir = join(tmp, DESK_STATE_DIR_NAME);
+  const { deskStateDir } = await import("./data-path.ts");
+  const stateDir = deskStateDir();
   if (kind === "symlink-dir") {
     const attacker = join(tmp, "attacker-state");
     plantAll(attacker);

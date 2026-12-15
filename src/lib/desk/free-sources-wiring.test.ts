@@ -1075,10 +1075,52 @@ test("a served or restored snapshot always carries a feed check equal to a fresh
 });
 
 test("serving or restoring a snapshot scores its feed check without writing the audit file, logging, or adding to the recent history", async () => {
-  const { readFileSync, openSync, fstatSync, closeSync, rmSync } = await import("node:fs");
+  // Watch the file calls while this test reads the audit file: it must be checked through its open handle.
+  const fsDefault = (await import("node:fs")).default as unknown as Record<string, (...a: unknown[]) => unknown>;
+  const { syncBuiltinESMExports } = await import("node:module");
+  const realFs = {
+    openSync: fsDefault.openSync!,
+    closeSync: fsDefault.closeSync!,
+    fstatSync: fsDefault.fstatSync!,
+    statSync: fsDefault.statSync!,
+    lstatSync: fsDefault.lstatSync!,
+  };
+  const auditFds = new Set<unknown>();
+  const fstatFds: unknown[] = [];
+  let pathChecksWhileReading = 0;
+  fsDefault.openSync = (...a: unknown[]) => {
+    const fd = realFs.openSync(...a);
+    if (a[0] === auditFile) auditFds.add(fd);
+    return fd;
+  };
+  fsDefault.closeSync = (...a: unknown[]) => {
+    auditFds.delete(a[0]);
+    return realFs.closeSync(...a);
+  };
+  fsDefault.fstatSync = (...a: unknown[]) => {
+    if (auditFds.has(a[0])) fstatFds.push(a[0]);
+    return realFs.fstatSync(...a);
+  };
+  fsDefault.statSync = (...a: unknown[]) => {
+    if (auditFds.size > 0) pathChecksWhileReading++;
+    return realFs.statSync(...a);
+  };
+  fsDefault.lstatSync = (...a: unknown[]) => {
+    if (auditFds.size > 0) pathChecksWhileReading++;
+    return realFs.lstatSync(...a);
+  };
+  syncBuiltinESMExports();
+  const { readFileSync, openSync, fstatSync, closeSync, rmSync, mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  // This test reads the audit file itself, so it keeps that file in its own fresh private folder.
+  const keepTestDir = process.env.DESK_TEST_DATA_DIR;
+  const ownTestDir = mkdtempSync(join(tmpdir(), "desk-audit-serve-"));
+  process.env.DESK_TEST_DATA_DIR = ownTestDir;
   const { dataPath, deskStateFile } = await import("./data-path.ts");
   const { scoreFeedsPure, recentFeedAudits } = await import("./feed-audit.ts");
   const auditFile = dataPath(deskStateFile("desk-feed-audit.json"));
+  assert.equal(auditFile, join(ownTestDir, "desk-feed-audit.json"), "the audit file is in this test's own private folder");
   // Opened once and read through that handle, so the check, the size and the text are the same file.
   const fileState = () => {
     let fd: number;
@@ -1156,6 +1198,10 @@ test("serving or restoring a snapshot scores its feed check without writing the 
     // One recorded check, as a build makes, so the file and the history hold something to compare.
     scoreFeeds(savedSnap());
     assert.ok(existsSync(auditFile), "the recorded check wrote the audit file");
+    // Read the file while it exists, so the check through the open handle really runs.
+    const recorded = fileState();
+    assert.notEqual(recorded, "missing", "the recorded audit file can be read");
+    assert.equal(recorded.split(" ").slice(2).join(" "), readFileSync(auditFile, "utf8"), "the read gives the audit file text");
     for (const p of paths) {
       fresh();
       clockAt(NOW);
@@ -1250,7 +1296,21 @@ test("serving or restoring a snapshot scores its feed check without writing the 
     console.info = realInfo;
     setTapeFrozen(false);
     mock.timers.reset();
+    if (keepTestDir === undefined) delete process.env.DESK_TEST_DATA_DIR;
+    else process.env.DESK_TEST_DATA_DIR = keepTestDir;
+    rmSync(ownTestDir, { recursive: true, force: true });
+    Object.assign(fsDefault, realFs);
+    syncBuiltinESMExports();
   }
+  assert.ok(fstatFds.length > 0, "the audit file is checked with fstat on its open handle");
+  assert.equal(pathChecksWhileReading, 0, "the audit file is never checked again by its path while it is read");
+});
+
+test("the audit-file test gives the test data folder back to the one the run started with", () => {
+  const dir = process.env.DESK_TEST_DATA_DIR ?? "";
+  assert.ok(dir.startsWith("/"), "the test data folder is set");
+  assert.equal(existsSync(dir), true, "the test data folder still exists");
+  assert.equal(dir.includes("desk-audit-serve-"), false, "not the folder the audit-file test made and removed");
 });
 
 // The four ways a saved snapshot reaches a caller: held in memory, held while the desk is paused,
