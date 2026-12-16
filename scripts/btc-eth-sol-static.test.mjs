@@ -486,12 +486,23 @@ function candleRows(daysAgoList, closeOf) {
 }
 const range = (n) => Array.from({ length: n }, (_, i) => i);
 
+// Outside requests the page tests answer or block: the two market data hosts and both Google font hosts.
+const OUTSIDE_REQUESTS = /^https:\/\/(api\.exchange\.coinbase\.com|api\.coingecko\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)\//;
+
 /** Opens the page with the market data requests answered from `replies` (a missing reply fails). */
 async function openPage(width, replies) {
   const ctx = await browser.newContext({ viewport: { width, height: 900 } });
   const page = await ctx.newPage();
   const pending = [];
-  await page.route(/^https:\/\/(api\.exchange\.coinbase\.com|api\.coingecko\.com|fonts\.)\//, (route) => {
+  // Outcome of every font request the browser finishes or fails, for the font-abort test below.
+  const fontRequests = [];
+  page.on("requestfinished", (req) => {
+    if (/^https:\/\/fonts\./.test(req.url())) fontRequests.push({ url: req.url(), outcome: "finished", error: null });
+  });
+  page.on("requestfailed", (req) => {
+    if (/^https:\/\/fonts\./.test(req.url())) fontRequests.push({ url: req.url(), outcome: "failed", error: req.failure()?.errorText ?? null });
+  });
+  await page.route(OUTSIDE_REQUESTS, (route) => {
     const url = route.request().url();
     if (url.startsWith("https://fonts.")) return route.abort();
     const key = Object.keys(replies).find((k) => url.includes(k));
@@ -504,7 +515,7 @@ async function openPage(width, replies) {
     return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(reply) });
   });
   await page.goto(origin + "/btc-eth-sol/", { waitUntil: "load" });
-  return { ctx, page, pending };
+  return { ctx, page, pending, fontRequests };
 }
 
 function liveReplies(extra = {}) {
@@ -811,4 +822,56 @@ test("sparkline date fallback: missing, mismatched or unusable dates space the p
   // Dates that do not move forward.
   checkEven([100, 80, 20, 10, 0], "dates run backwards");
   checkEven([5, 5, 5, 5, 5], "dates all the same");
+});
+
+test("page tests intercept both Google font hosts and leave unrelated hosts alone", () => {
+  for (const url of ["https://fonts.googleapis.com/css2?family=Inter", "https://fonts.gstatic.com/s/inter/v1/font.woff2"]) {
+    assert.equal(OUTSIDE_REQUESTS.test(url), true, url);
+    assert.equal(url.startsWith("https://fonts."), true, url);
+  }
+  for (const url of ["https://api.exchange.coinbase.com/products/ETH-USD/stats", "https://api.coingecko.com/api/v3/simple/price"]) {
+    assert.equal(OUTSIDE_REQUESTS.test(url), true, url);
+  }
+  for (const url of [
+    "https://example.com/font.woff2",
+    "https://fonts.example.com/x",
+    "https://fonts.googleapis.com.example.com/css2",
+    // Look-alikes where a dot in the font host became another character.
+    "https://fontsXgoogleapis.com/css2",
+    "https://fonts-googleapis.com/css2",
+    "https://fontsXgstatic.com/x.woff2",
+    "https://fonts-gstatic.com/x.woff2",
+    // A font host that appears later, inside another site's URL.
+    "https://evil.example/?u=https://fonts.googleapis.com/css2",
+    "https://evil.example/https://fonts.gstatic.com/x.woff2",
+  ]) {
+    assert.equal(OUTSIDE_REQUESTS.test(url), false, url);
+  }
+});
+
+test("page tests abort the Google Fonts stylesheet and font file requests in the browser", async () => {
+  const { ctx, page, fontRequests } = await openPage(1280, liveReplies());
+  try {
+    // The stylesheet is aborted, so the page never asks for the font files itself; request one directly.
+    const fontFile = "https://fonts.gstatic.com/s/ibmplexmono/v19/probe.woff2";
+    await page.evaluate((href) => {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = href;
+      document.head.appendChild(link);
+    }, fontFile);
+    const outcomeOf = (prefix) => fontRequests.find((r) => r.url.startsWith(prefix));
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline && !(outcomeOf("https://fonts.googleapis.com/") && outcomeOf("https://fonts.gstatic.com/"))) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    for (const prefix of ["https://fonts.googleapis.com/", "https://fonts.gstatic.com/"]) {
+      const got = outcomeOf(prefix);
+      assert.ok(got, prefix + " request finished or failed");
+      assert.equal(got.outcome, "failed", prefix + " " + JSON.stringify(got));
+      assert.equal(got.error, "net::ERR_FAILED", prefix + " " + JSON.stringify(got));
+    }
+  } finally {
+    await ctx.close();
+  }
 });
