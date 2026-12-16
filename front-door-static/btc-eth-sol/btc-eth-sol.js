@@ -30,6 +30,11 @@
     var n = Number(v);
     return Number.isFinite(n) && n > 0 ? n : null;
   }
+  /* A dominance share must be a number, or a numeric string, that is finite and above zero. */
+  function share(v) {
+    if (typeof v !== "number" && typeof v !== "string") return null;
+    return num(v);
+  }
   function set(id, text) {
     var el = document.getElementById(id);
     if (el) el.textContent = text;
@@ -49,7 +54,9 @@
   }
   /* Coinbase daily candles: [time, low, high, open, close, volume], time in unix seconds.
      Returns closes oldest to newest for a change of `days`: last close vs the close `days`
-     earlier. One-day slack covers a missing boundary candle only; it never widens a complete history. */
+     earlier. One-day slack covers a missing boundary candle only; it never widens a complete history.
+     The returned array also carries `times`, the candle time of each close, so the sparkline can place
+     each point by its date. */
   function closes(rows, days) {
     if (!Array.isArray(rows) || days < 1) return [];
     var pts = rows
@@ -80,19 +87,33 @@
     var span = newest.t - start.t;
     if (span < need - slack || span > need + slack) return [];
     var out = [];
+    var times = [];
     for (i = 0; i < pts.length; i++) {
-      if (pts[i].t >= start.t && pts[i].t <= newest.t) out.push(pts[i].c);
+      if (pts[i].t >= start.t && pts[i].t <= newest.t) {
+        out.push(pts[i].c);
+        times.push(pts[i].t);
+      }
     }
+    out.times = times;
     return out.length >= 2 ? out : [];
   }
-  function spark(id, series) {
+  /* Points are placed across the chart by their candle date, so a missing daily candle leaves a gap
+     instead of shifting the rest of the line. Without usable dates, points are spaced evenly. */
+  function spark(id, series, times) {
     var svg = document.getElementById(id);
     if (!svg || series.length < 2) return;
+    var byDate =
+      Array.isArray(times) &&
+      times.length === series.length &&
+      times.every(function (t) { return Number.isFinite(t); }) &&
+      times[times.length - 1] > times[0];
     var min = Math.min.apply(null, series);
     var max = Math.max.apply(null, series);
     var span = max - min || 1;
     var pts = series.map(function (v, i) {
-      var x = (i / (series.length - 1)) * 100;
+      var x = byDate
+        ? ((times[i] - times[0]) / (times[times.length - 1] - times[0])) * 100
+        : (i / (series.length - 1)) * 100;
       var y = 38 - ((v - min) / span) * 36;
       return x.toFixed(2) + "," + y.toFixed(2);
     });
@@ -146,9 +167,11 @@
       getJson(CB + "ETH-USD/stats").then(function (j) {
         var last = num(j.last);
         var open = num(j.open);
-        if (!last) throw new Error("eth");
+        /* The live price and its 24-hour change come together; without a usable opening price the dated
+           snapshot stays, so a live price never sits next to the snapshot's change. */
+        if (!last || !open) throw new Error("eth");
         set("bes-eth-usd", usd(last));
-        if (open) setChange("bes-eth-usd-chg", ((last - open) / open) * 100, "in 24 hours");
+        setChange("bes-eth-usd-chg", ((last - open) / open) * 100, "in 24 hours");
       }),
     ),
   );
@@ -165,7 +188,7 @@
         set("bes-btc-eth", "1 BTC = " + fixed(1 / last, 2) + " ETH");
         s[s.length - 1] = last;
         setChange("bes-eth-btc-chg", ((last - s[0]) / s[0]) * 100, "in 30 days");
-        spark("bes-eth-btc-spark", s);
+        spark("bes-eth-btc-spark", s, s.times);
       }),
     ),
   );
@@ -184,7 +207,7 @@
         var series = s.map(function (v) { return 1 / v; });
         series[series.length - 1] = ethSol;
         setChange("bes-eth-sol-chg", ((ethSol - series[0]) / series[0]) * 100, "in 30 days");
-        spark("bes-eth-sol-spark", series);
+        spark("bes-eth-sol-spark", series, s.times);
       }),
     ),
   );
@@ -216,11 +239,12 @@
       getJson(CG + "global").then(function (j) {
         var p = j && j.data && j.data.market_cap_percentage;
         var btc = p && num(p.btc);
-        if (!btc) throw new Error("global");
+        var eth = p && share(p.eth);
+        var sol = p && share(p.sol);
+        /* All three shares come together; if ETH or SOL is missing the dated snapshot stays for the whole card. */
+        if (!btc || !eth || !sol) throw new Error("global");
         set("bes-dom-btc", fixed(btc, 1) + "%");
-        var eth = num(p.eth);
-        var sol = num(p.sol);
-        if (eth && sol) set("bes-dom-alts", "ETH " + fixed(eth, 1) + "% · SOL " + fixed(sol, 1) + "%");
+        set("bes-dom-alts", "ETH " + fixed(eth, 1) + "% · SOL " + fixed(sol, 1) + "%");
       }),
     ),
   );

@@ -3,6 +3,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import http from "node:http";
+import { existsSync } from "node:fs";
+import { after, before } from "node:test";
+import { chromium } from "playwright";
+import { startFrontDoor } from "./do-start.mjs";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const page = read("front-door-static/btc-eth-sol/index.html");
@@ -80,9 +85,14 @@ function closes(rows, days) {
   var span = newest.t - start.t;
   if (span < need - slack || span > need + slack) return [];
   var out = [];
+  var times = [];
   for (i = 0; i < pts.length; i++) {
-    if (pts[i].t >= start.t && pts[i].t <= newest.t) out.push(pts[i].c);
+    if (pts[i].t >= start.t && pts[i].t <= newest.t) {
+      out.push(pts[i].c);
+      times.push(pts[i].t);
+    }
   }
+  out.times = times;
   return out.length >= 2 ? out : [];
 }
 function squash(s) {
@@ -206,7 +216,7 @@ test("closes() compares the last close to the close 30 days earlier, and slack n
   assert.equal(full[full.length - 1], long[long.length - 1]);
 
   const exact = long.slice(10);
-  assert.deepEqual(closes(rowsFrom(exact), 30), exact);
+  assert.deepEqual([...closes(rowsFrom(exact), 30)], exact);
 
   const missing30 = closes(rowsFrom(long, 30), 30);
   assert.equal(missing30[0], long[long.length - 1 - 29]);
@@ -234,6 +244,14 @@ test("closes() compares the last close to the close 30 days earlier, and slack n
   assert.deepEqual(closes([], 30), []);
   assert.deepEqual(closes([[newest, 1, 1, 1, 10, 1]], 30), []);
   assert.deepEqual(closes(rowsFrom(long), 0), []);
+
+  // closes() also carries the candle time of each close, oldest to newest, for date-spaced sparklines.
+  const timed = closes(rowsFrom(long), 30);
+  assert.equal(timed.times.length, timed.length);
+  assert.deepEqual(timed.times, Array.from({ length: 31 }, (_, i) => newest - (30 - i) * step));
+  const timedGap = closes(rowsFrom(long, 20), 30);
+  assert.equal(timedGap.length, 30);
+  assert.deepEqual(timedGap.times, Array.from({ length: 31 }, (_, i) => 30 - i).filter((d) => d !== 20).map((d) => newest - d * step));
 });
 
 
@@ -409,4 +427,388 @@ test("nav row uses the page's own title and description", () => {
   const row = nav.split('path: "/btc-eth-sol",')[1].split("  },")[0];
   assert.ok(row.includes(`title: ${JSON.stringify(title)},`), row);
   assert.ok(row.includes(`hint: ${JSON.stringify(d)},`), row);
+});
+
+let stub;
+let door;
+let origin;
+let browser;
+
+before(async () => {
+  stub = http.createServer((req, res) => {
+    res.writeHead(307, { Location: "/elsewhere/" });
+    res.end();
+  });
+  await new Promise((r) => stub.listen(0, "127.0.0.1", r));
+  door = startFrontDoor({ port: 0, host: "127.0.0.1", nitroPort: stub.address().port });
+  await new Promise((r) => (door.listening ? r() : door.once("listening", r)));
+  origin = "http://127.0.0.1:" + door.address().port;
+  const launch = { headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] };
+  try {
+    browser = await chromium.launch(launch);
+    console.log("page tests: launched Playwright's Chromium " + browser.version());
+  } catch (err) {
+    if (!existsSync("/usr/bin/google-chrome")) throw err;
+    browser = await chromium.launch({ ...launch, executablePath: "/usr/bin/google-chrome" });
+    console.log("page tests: launched /usr/bin/google-chrome " + browser.version());
+  }
+});
+
+after(async () => {
+  if (browser) await browser.close();
+  if (door) door.close();
+  if (stub) stub.close();
+});
+
+function getServed(path) {
+  return new Promise((resolve, reject) => {
+    http
+      .get({ host: "127.0.0.1", port: door.address().port, path, headers: { host: "s1r1us.ai" } }, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => (body += c));
+        res.on("end", () => resolve({ status: res.statusCode, location: res.headers.location, body }));
+      })
+      .on("error", reject);
+  });
+}
+
+const DAY = 86400;
+const NEWEST = 1794000000 - (1794000000 % DAY);
+function candleRows(daysAgoList, closeOf) {
+  return daysAgoList
+    .slice()
+    .sort((a, b) => b - a)
+    .map((d) => {
+      const c = closeOf(d);
+      return [NEWEST - d * DAY, c, c, c, c, 10];
+    });
+}
+const range = (n) => Array.from({ length: n }, (_, i) => i);
+
+/** Opens the page with the market data requests answered from `replies` (a missing reply fails). */
+async function openPage(width, replies) {
+  const ctx = await browser.newContext({ viewport: { width, height: 900 } });
+  const page = await ctx.newPage();
+  const pending = [];
+  await page.route(/^https:\/\/(api\.exchange\.coinbase\.com|api\.coingecko\.com|fonts\.)\//, (route) => {
+    const url = route.request().url();
+    if (url.startsWith("https://fonts.")) return route.abort();
+    const key = Object.keys(replies).find((k) => url.includes(k));
+    if (key == null) return route.abort();
+    const reply = replies[key];
+    if (reply === "hold") {
+      pending.push(route);
+      return undefined;
+    }
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(reply) });
+  });
+  await page.goto(origin + "/btc-eth-sol/", { waitUntil: "load" });
+  return { ctx, page, pending };
+}
+
+function liveReplies(extra = {}) {
+  const full = range(41);
+  return {
+    "ETH-USD/stats": { last: "2000.00", open: "1900.00" },
+    "ETH-BTC/stats": { last: "0.03000" },
+    "ETH-BTC/candles": candleRows(full, (d) => 0.03 + d * 0.0001),
+    "SOL-ETH/stats": { last: "0.04000" },
+    "SOL-ETH/candles": candleRows(full, (d) => 0.04 + d * 0.0001),
+    "simple/price": {
+      bitcoin: { usd_market_cap: 2e12 },
+      ethereum: { usd_market_cap: 4e11 },
+      solana: { usd_market_cap: 1e11 },
+    },
+    "global": { data: { market_cap_percentage: { btc: 60, eth: 11, sol: 2.5 } } },
+    ...extra,
+  };
+}
+
+async function settled(page) {
+  await page.waitForFunction(() => document.getElementById("bes-status-kind").textContent !== "Dated snapshot", null, {
+    timeout: 15000,
+  });
+}
+
+const rgb = (c) => (c.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
+const lum = (c) => {
+  const [r, g, b] = c.map((v) => {
+    v /= 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (c1, c2) => {
+  const l1 = lum(c1);
+  const l2 = lum(c2);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+};
+
+const text = (page, id) => page.$eval("#" + id, (el) => el.textContent);
+
+for (const [name, width] of [["desktop", 1280], ["phone", 390]]) {
+  test("change labels keep their up and down colours on " + name, async () => {
+    const { ctx, page } = await openPage(width, {});
+    try {
+      const got = await page.evaluate(() => {
+        const probe = document.createElement("span");
+        document.body.appendChild(probe);
+        const colourOf = (v) => {
+          probe.style.color = v;
+          return getComputedStyle(probe).color;
+        };
+        const root = getComputedStyle(document.documentElement);
+        const out = {
+          teal: colourOf(root.getPropertyValue("--teal").trim()),
+          danger: colourOf(root.getPropertyValue("--danger").trim()),
+          text: colourOf(root.getPropertyValue("--text").trim()),
+          labels: {},
+        };
+        for (const id of ["bes-eth-usd-chg", "bes-eth-btc-chg", "bes-eth-sol-chg"]) {
+          const el = document.getElementById(id);
+          out.labels[id] = { cls: el.className, color: getComputedStyle(el).color, bg: getComputedStyle(el.closest("li")).backgroundColor };
+        }
+        probe.remove();
+        return out;
+      });
+      assert.notEqual(got.teal, got.text);
+      assert.notEqual(got.danger, got.text);
+      // Each down label is at least 4.5:1 against the card background it sits on.
+      for (const id of ["bes-eth-usd-chg", "bes-eth-btc-chg"]) {
+        const ratio = contrast(rgb(got.labels[id].color), rgb(got.labels[id].bg));
+        assert.ok(ratio >= 4.5, id + " " + name + " contrast " + ratio.toFixed(2) + ":1 on " + got.labels[id].bg);
+      }
+      for (const id of ["bes-eth-usd-chg", "bes-eth-btc-chg"]) assert.deepEqual(rgb(got.labels[id].bg), [28, 33, 38], id + " card background " + name);
+      for (const id of ["bes-eth-usd-chg", "bes-eth-btc-chg"]) {
+        assert.match(got.labels[id].cls, /\bbes-down\b/, id);
+        assert.equal(got.labels[id].color, "rgb(220, 118, 118)", id + " " + name);
+      }
+      assert.match(got.labels["bes-eth-sol-chg"].cls, /\bbes-up\b/);
+      assert.equal(got.labels["bes-eth-sol-chg"].color, got.teal, "bes-eth-sol-chg " + name);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test("hidden ratio sparklines take no space before history loads or when it fails on " + name, async () => {
+    const held = await openPage(width, liveReplies({ "ETH-BTC/candles": "hold", "SOL-ETH/candles": "hold" }));
+    try {
+      await settled(held.page);
+      for (const id of ["bes-eth-btc-spark", "bes-eth-sol-spark"]) {
+        const s = await held.page.$eval("#" + id, (el) => ({
+          hidden: el.hasAttribute("hidden"),
+          display: getComputedStyle(el).display,
+          height: el.getBoundingClientRect().height,
+        }));
+        assert.equal(s.hidden, true, id);
+        assert.equal(s.display, "none", id + " before history loads, " + name);
+        assert.equal(s.height, 0, id + " before history loads, " + name);
+      }
+    } finally {
+      await held.ctx.close();
+    }
+    const failed = await openPage(width, {});
+    try {
+      await failed.page.waitForTimeout(500);
+      for (const id of ["bes-eth-btc-spark", "bes-eth-sol-spark"]) {
+        const s = await failed.page.$eval("#" + id, (el) => ({
+          display: getComputedStyle(el).display,
+          height: el.getBoundingClientRect().height,
+        }));
+        assert.equal(s.display, "none", id + " when history fails, " + name);
+        assert.equal(s.height, 0, id + " when history fails, " + name);
+      }
+    } finally {
+      await failed.ctx.close();
+    }
+  });
+}
+
+test("loaded ratio sparklines are shown and spaced by candle date, so a missing candle leaves a gap", async () => {
+  const gapDays = range(41).filter((d) => d !== 20 && d !== 10);
+  const { ctx, page } = await openPage(1280, liveReplies({
+    "ETH-BTC/candles": candleRows(gapDays, (d) => 0.03 + d * 0.0001),
+    "SOL-ETH/candles": candleRows(gapDays, (d) => 0.04 + d * 0.0001),
+  }));
+  try {
+    await settled(page);
+    assert.equal(await text(page, "bes-status-kind"), "Live data");
+    for (const id of ["bes-eth-btc-spark", "bes-eth-sol-spark"]) {
+      const s = await page.$eval("#" + id, (el) => ({
+        hidden: el.hasAttribute("hidden"),
+        display: getComputedStyle(el).display,
+        height: el.getBoundingClientRect().height,
+        points: el.querySelector("polyline").getAttribute("points"),
+      }));
+      assert.equal(s.hidden, false, id);
+      assert.notEqual(s.display, "none", id);
+      assert.ok(s.height > 0, id);
+      const xs = s.points.trim().split(/\s+/).map((p) => Number(p.split(",")[0]));
+      // Window: the candle 30 days back through the newest, minus the two missing days.
+      const daysAgo = range(31).filter((d) => d !== 20 && d !== 10).reverse();
+      assert.equal(xs.length, daysAgo.length, id);
+      const first = daysAgo[0];
+      const last = daysAgo[daysAgo.length - 1];
+      daysAgo.forEach((d, i) => {
+        const want = ((first - d) / (first - last)) * 100;
+        assert.ok(Math.abs(xs[i] - want) < 0.02, id + " point " + i + " at " + xs[i] + ", expected " + want.toFixed(2));
+      });
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("a complete 30-day history spaces its sparkline points one day apart", async () => {
+  const { ctx, page } = await openPage(1280, liveReplies());
+  try {
+    await settled(page);
+    const pts = await page.$eval("#bes-eth-btc-spark polyline", (el) => el.getAttribute("points"));
+    const xs = pts.trim().split(/\s+/).map((p) => Number(p.split(",")[0]));
+    assert.equal(xs.length, 31);
+    xs.forEach((x, i) => assert.ok(Math.abs(x - (i / 30) * 100) < 0.02, "point " + i));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("ETH price: a reply with a price but no usable opening price keeps the dated snapshot price and change", async () => {
+  for (const open of [undefined, null, "", "0", "-5", "n/a"]) {
+    const reply = { last: "2000.00" };
+    if (open !== undefined) reply.open = open;
+    const { ctx, page } = await openPage(1280, liveReplies({ "ETH-USD/stats": reply }));
+    try {
+      await settled(page);
+      assert.equal(await text(page, "bes-eth-usd"), "$1,792.62", "open " + open);
+      assert.equal(await text(page, "bes-eth-usd-chg"), "▼ -1.91% in 24 hours", "open " + open);
+      assert.match(await text(page, "bes-status-kind"), /^Partly live data/, "open " + open);
+      assert.equal(await text(page, "bes-eth-btc"), "0.03000 BTC");
+    } finally {
+      await ctx.close();
+    }
+  }
+  const { ctx, page } = await openPage(1280, liveReplies());
+  try {
+    await settled(page);
+    assert.equal(await text(page, "bes-eth-usd"), "$2,000.00");
+    assert.equal(await text(page, "bes-eth-usd-chg"), "▲ +5.26% in 24 hours");
+    assert.equal(await text(page, "bes-status-kind"), "Live data");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("bitcoin dominance: a reply with bitcoin but no ETH or SOL keeps the whole dated snapshot", async () => {
+  const cases = [
+    { btc: 60, sol: 2.5 },
+    { btc: 60, eth: 11 },
+    { btc: 60 },
+    { btc: 60, eth: null, sol: 2.5 },
+    { btc: 60, eth: 11, sol: "0" },
+  ];
+  for (const p of cases) {
+    const { ctx, page } = await openPage(1280, liveReplies({ global: { data: { market_cap_percentage: p } } }));
+    try {
+      await settled(page);
+      assert.equal(await text(page, "bes-dom-btc"), "59.0%", JSON.stringify(p));
+      assert.equal(await text(page, "bes-dom-alts"), "ETH 10.1% · SOL 2.0%", JSON.stringify(p));
+      assert.match(await text(page, "bes-status-kind"), /^Partly live data/, JSON.stringify(p));
+    } finally {
+      await ctx.close();
+    }
+  }
+  const { ctx, page } = await openPage(1280, liveReplies());
+  try {
+    await settled(page);
+    assert.equal(await text(page, "bes-dom-btc"), "60.0%");
+    assert.equal(await text(page, "bes-dom-alts"), "ETH 11.0% · SOL 2.5%");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("the front door serves the page, redirects the no-slash path, and answers missing subpaths with 404", async () => {
+  const pageRes = await getServed("/btc-eth-sol/");
+  assert.equal(pageRes.status, 200);
+  assert.match(pageRes.body, /<h1 id="btc-eth-sol-h1">BTC vs ETH vs SOL:/);
+  for (const asset of ["/btc-eth-sol/btc-eth-sol.css", "/btc-eth-sol/btc-eth-sol.js"]) {
+    assert.equal((await getServed(asset)).status, 200, asset);
+  }
+  const bare = await getServed("/btc-eth-sol");
+  assert.equal(bare.status, 308);
+  assert.equal(bare.location, "/btc-eth-sol/");
+  const bareQuery = await getServed("/btc-eth-sol?x=1");
+  assert.equal(bareQuery.status, 308);
+  assert.equal(bareQuery.location, "/btc-eth-sol/?x=1");
+  for (const p of ["/btc-eth-sol/nope/", "/btc-eth-sol/nope", "/btc-eth-sol/missing.css"]) {
+    assert.equal((await getServed(p)).status, 404, p);
+  }
+});
+
+test("bitcoin dominance: a negative, NaN, infinite or non-number ETH or SOL share keeps the whole dated snapshot", async () => {
+  const bad = [-5, "-5", "-0.5", "NaN", NaN, "Infinity", "-Infinity", "n/a", true, false, [11], { v: 11 }];
+  for (const v of bad) {
+    for (const p of [
+      { btc: 60, eth: v, sol: 2.5 },
+      { btc: 60, eth: 11, sol: v },
+    ]) {
+      const { ctx, page } = await openPage(1280, liveReplies({ global: { data: { market_cap_percentage: p } } }));
+      try {
+        await settled(page);
+        const label = JSON.stringify(p);
+        assert.equal(await text(page, "bes-dom-btc"), "59.0%", label);
+        assert.equal(await text(page, "bes-dom-alts"), "ETH 10.1% · SOL 2.0%", label);
+        assert.doesNotMatch(await text(page, "bes-dom-alts"), /-|∞|NaN/, label);
+        assert.match(await text(page, "bes-status-kind"), /^Partly live data/, label);
+      } finally {
+        await ctx.close();
+      }
+    }
+  }
+});
+
+test("sparkline date fallback: missing, mismatched or unusable dates space the points evenly", () => {
+  const spark = new Function(extractFn(js, "spark") + "; return spark;")();
+  // The page looks the chart up by id; give the extracted function a stand-in document.
+  const run = (series, times) => {
+    const had = Object.prototype.hasOwnProperty.call(globalThis, "document");
+    const prev = globalThis.document;
+    let points = null;
+    globalThis.document = {
+      getElementById: () => ({
+        querySelector: () => ({ setAttribute: (k, v) => { if (k === "points") points = v; } }),
+        removeAttribute: () => {},
+      }),
+    };
+    try {
+      spark("spark", series, times);
+    } finally {
+      if (had) globalThis.document = prev;
+      else delete globalThis.document;
+    }
+    return points;
+  };
+  const xs = (points) => points.trim().split(/\s+/).map((p) => Number(p.split(",")[0]));
+  const series = [3, 1, 4, 2, 5];
+  const even = [0, 25, 50, 75, 100];
+  const checkEven = (times, label) => {
+    const got = xs(run(series, times));
+    assert.equal(got.length, series.length, label);
+    got.forEach((x, i) => assert.ok(Number.isFinite(x) && Math.abs(x - even[i]) < 0.02, label + " point " + i + " at " + x));
+  };
+  // Usable dates: placed by date, so the fallback cases below are a real difference.
+  const byDate = xs(run(series, [0, 10, 20, 80, 100]));
+  [0, 10, 20, 80, 100].forEach((t, i) => assert.ok(Math.abs(byDate[i] - t) < 0.02, "by date point " + i));
+  // Not a list of dates.
+  for (const t of [undefined, null, "0,10,20,80,100", { 0: 0, length: 5 }]) checkEven(t, "not a list: " + JSON.stringify(t));
+  // A list of the wrong length.
+  checkEven([0, 10, 20, 100], "too few dates");
+  checkEven([0, 10, 20, 80, 90, 100], "too many dates");
+  checkEven([], "no dates");
+  // A date that is not a finite number.
+  for (const bad of [NaN, Infinity, -Infinity, undefined, null, "10"]) checkEven([0, 10, bad, 80, 100], "bad date " + String(bad));
+  // Dates that do not move forward.
+  checkEven([100, 80, 20, 10, 0], "dates run backwards");
+  checkEven([5, 5, 5, 5, 5], "dates all the same");
 });

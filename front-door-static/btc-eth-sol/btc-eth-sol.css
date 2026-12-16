@@ -33,8 +33,13 @@
 .bes-stats .sub { display: block; margin-top: 0.2rem; font-size: 0.85rem; color: var(--text); font-family: "IBM Plex Mono", monospace; }
 .bes-stats .src { display: block; margin-top: 0.35rem; font-size: 0.72rem; color: var(--muted); }
 .bes-up { color: var(--teal); }
-.bes-down { color: var(--danger); }
+/* The card rule above sets .sub to the normal text colour; the change labels keep their up/down colour.
+   Down labels use a lighter red than the shared danger colour so they reach 4.5:1 on the card background. */
+.bes-stats .sub.bes-up { color: var(--teal); }
+.bes-stats .sub.bes-down { color: #dc7676; }
 .bes-spark { display: block; width: 100%; height: 40px; margin-top: 0.4rem; }
+/* A sparkline stays hidden until its history loads, so no empty slot shows before that or when it fails. */
+.bes-spark[hidden] { display: none; }
 .bes-spark polyline { fill: none; stroke: var(--teal); stroke-width: 1.5; }
 .bes-status { font-size: 0.85rem; color: var(--muted); margin: 0.25rem 0 1rem; }
 .bes-status strong { color: var(--text); }
