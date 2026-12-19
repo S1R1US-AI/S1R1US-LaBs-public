@@ -124,3 +124,6 @@ artifacts/*.env
 
 # og now points at /og.jpg; file kept locally, not in the public tree
 /front-door-static/dripped-out-matrix/images/dripped-out-matrix-tv-head-dancer-disco-dj-hero-og.jpg
+
+# desk state folder made in the working directory when the app runs without a data folder
+s1r1us-desk-state/

@@ -14,8 +14,10 @@
  * no orders create, no keys, no source, no visitor-URL fetch, no push webhooks.
  */
 import { limitFromEnv } from "./limit-env.ts";
-export const AGENT_JSON_MAX = limitFromEnv("S1R1US_AGENT_JSON_MAX", 16_384, 1_024, 1_048_576);
-export const MCP_BATCH_MAX = limitFromEnv("S1R1US_MCP_BATCH_MAX", 8, 1, 64);
+// Marked pure so a browser build that only reads MCP_TOOLS drops these two reads, and with them the
+// setting names, instead of shipping the names in a public chunk.
+export const AGENT_JSON_MAX = /* @__PURE__ */ limitFromEnv("S1R1US_AGENT_JSON_MAX", 16_384, 1_024, 1_048_576);
+export const MCP_BATCH_MAX = /* @__PURE__ */ limitFromEnv("S1R1US_MCP_BATCH_MAX", 8, 1, 64);
 
 export const MCP_TOOLS = new Set([
   "bot7_call",

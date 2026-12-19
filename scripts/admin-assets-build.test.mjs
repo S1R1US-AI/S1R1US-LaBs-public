@@ -117,6 +117,14 @@ test("the public miners panel does not name internal settings, source files or f
   }
 });
 
+test("no public script names a server setting, whichever quote style the minifier used", () => {
+  const dir = join(ROOT, ".output/public/assets");
+  if (!existsSync(dir)) return;
+  for (const f of readdirSync(dir).filter((n) => /\.js$/.test(n))) {
+    assert.doesNotMatch(readFileSync(join(dir, f), "utf8"), /S1R1US_[A-Z0-9_]{3,}/, f + ": server setting name");
+  }
+});
+
 test("the build lists its current admin-family names for the front door", () => {
   const p = join(ROOT, ".output/server/admin-assets/admin-assets.json");
   if (!existsSync(p)) return;

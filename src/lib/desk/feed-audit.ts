@@ -1,5 +1,6 @@
 import { dataPath, deskStateFile, writeDeskFile } from "./data-path.ts";
 import { DATA_FEEDS } from "./policy";
+import { usableEtfFlow } from "./free-sources";
 import type { DeskSnapshot, FeedAudit, FeedAuditRow } from "./types";
 
 const RING: FeedAudit[] = [];
@@ -10,7 +11,11 @@ function row(id: string, ok: boolean, detail: string): FeedAuditRow {
   return { id, ok, detail };
 }
 
-export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
+/**
+ * The feed check of a snapshot, worked out from the snapshot alone. It writes no file, logs nothing
+ * and adds nothing to the recent history, so it can score a snapshot again each time it is served.
+ */
+export function scoreFeedsPure(snap: DeskSnapshot): FeedAudit {
   const err = (id: string) => snap.errors.find((e) => e.toLowerCase().startsWith(id.toLowerCase()));
   const rows: FeedAuditRow[] = DATA_FEEDS.map((f) => {
     const fail = err(f.id);
@@ -40,8 +45,8 @@ export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
       case "capital":
         return row(
           f.id,
-          snap.capital.etfFlow != null || snap.capital.bars.some((b) => b.usd != null),
-          `ETF flow ${snap.capital.etfFlow ?? "n/a"}`,
+          usableEtfFlow(snap.capital) != null || snap.capital.bars.some((b) => b.usd != null),
+          `ETF flow ${usableEtfFlow(snap.capital) ?? "n/a"}`,
         );
       case "pools":
         return row(f.id, snap.pools.pools.length > 0, `${snap.pools.pools.length} pools · hunt ${snap.pools.reviewedAt}`);
@@ -61,6 +66,18 @@ export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
         return row(f.id, snap.strategy.products.length > 0, `${snap.strategy.products.length} products`);
       case "holders":
         return row(f.id, snap.holders.holders.length > 0, `${snap.holders.holders.length} holders`);
+      case "fiscal": {
+        const st = snap.freeData?.stamps.find((x) => x.id === "fiscal");
+        const d = snap.freeData?.debt;
+        return row(f.id, Boolean(d) && !st?.stale, d ? `debt ${d.totalUsd.toFixed(0)} as of ${d.asOf}${st?.stale ? " (stale)" : ""}` : st?.note || "missing");
+      }
+      case "cmc": {
+        const st = snap.freeData?.stamps.find((x) => x.id === "cmc");
+        const n = snap.freeData?.cmc.length ?? 0;
+        // No key set is a known optional state, not an outage.
+        if (st?.note === "key not set") return row(f.id, true, "key not set (optional)");
+        return row(f.id, n > 0 && !st?.stale, `${n} quotes${st?.asOf ? ` · ${st.asOf}` : ""}${st?.stale ? " (stale)" : ""}`);
+      }
       case "pred":
         return row(
           f.id,
@@ -73,13 +90,21 @@ export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
   rows.push(row("gold-btc", goldOk, goldOk ? `${snap.goldBtc.ozPerBtc?.toFixed(1)} oz` : "missing"));
   const ok = rows.filter((r) => r.ok).length;
   const fail = rows.length - ok;
-  const audit: FeedAudit = {
+  return {
     at: snap.fetchedAt,
     pullMs: snap.pullMs,
     ok,
     fail,
     rows,
   };
+}
+
+/**
+ * The feed check of a freshly built snapshot. It records the result: the recent history keeps it,
+ * the audit file is written, and one line is logged.
+ */
+export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
+  const audit = scoreFeedsPure(snap);
   RING.unshift(audit);
   if (RING.length > RING_MAX) RING.length = RING_MAX;
   if (typeof window === "undefined") {
@@ -90,7 +115,7 @@ export function scoreFeeds(snap: DeskSnapshot): FeedAudit {
     }
   }
   console.info(
-    `[desk-feeds] ${audit.at} ${audit.pullMs}ms ok=${ok} fail=${fail}${fail ? ` · ${rows.filter((r) => !r.ok).map((r) => r.id).join(",")}` : ""}`,
+    `[desk-feeds] ${audit.at} ${audit.pullMs}ms ok=${audit.ok} fail=${audit.fail}${audit.fail ? ` · ${audit.rows.filter((r) => !r.ok).map((r) => r.id).join(",")}` : ""}`,
   );
   return audit;
 }
