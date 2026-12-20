@@ -8,8 +8,22 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const nav = read("src/lib/desk/public-nav.ts");
 const html = read("front-door-static/faq/index.html");
 
+function stripTags(s) {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const lt = s.indexOf("<", i);
+    if (lt < 0) return out + s.slice(i);
+    out += s.slice(i, lt);
+    const gt = s.indexOf(">", lt + 1);
+    if (gt < 0) return out;
+    i = gt + 1;
+  }
+  return out;
+}
+
 test("FAQ_ITEMS carries the new static FAQ anchors in the same leading order", () => {
-  for (const id of ["meet-the-humans", "contact-team", "book-dj-mo-funky", "future", "copyright-policy", "look-who-is-woke-now", "cosmic-c0d3", "newsletter", "escape-the-matrix", "global-uprisings"]) {
+  for (const id of ["does-s1r1us-ai-accept-crypto", "meet-the-humans", "contact-team", "book-dj-mo-funky", "future", "copyright-policy", "look-who-is-woke-now", "cosmic-c0d3", "newsletter", "escape-the-matrix", "global-uprisings"]) {
     assert.match(nav, new RegExp(`id: "${id}"`), `FAQ_ITEMS missing ${id}`);
     assert.match(html, new RegExp(`class="faq-item" id="${id}"`), `static FAQ missing ${id}`);
   }
@@ -62,4 +76,24 @@ test("SEO follow-up: per-page lastmod, branded titles, trimmed descriptions, no 
     const c = read(`front-door-static/${f}/index.html`).match(/rel="canonical" href="https:\/\/s1r1us\.ai([^"]*)"/)[1];
     assert.equal(c, `/${f}/`, `${f} canonical`);
   }
+});
+
+test("FAQ_ITEMS carries Does S1R1US.ai Accept Crypto? with the exact static FAQ #6 answer", () => {
+  assert.equal(nav.split('id: "does-s1r1us-ai-accept-crypto",').length - 1, 1, "FAQ_ITEMS has exactly one does-s1r1us-ai-accept-crypto entry");
+  const at = nav.indexOf('id: "does-s1r1us-ai-accept-crypto",');
+  const qLine = nav.slice(at).match(/\n\s*q: ("(?:[^"\\]|\\.)*"),/);
+  const aLine = nav.slice(at).match(/\n\s*a: ("(?:[^"\\]|\\.)*"),/);
+  assert.ok(qLine && aLine, "FAQ_ITEMS entry has q and a");
+  const item = { q: JSON.parse(qLine[1]), a: JSON.parse(aLine[1]) };
+  assert.equal(item.q, "Does S1R1US.ai Accept Crypto?");
+  const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
+  const faq = blocks.flatMap((b) => b["@graph"] ?? [b]).find((n) => n["@type"] === "FAQPage");
+  const q = faq.mainEntity.find((x) => String(x.url || "").endsWith("#does-s1r1us-ai-accept-crypto"));
+  assert.ok(q, "static FAQPage JSON-LD has the Does S1R1US.ai Accept Crypto? question");
+  const norm = (s) => String(s).replace(/\s+/g, " ").trim();
+  assert.equal(norm(item.a), norm(q.acceptedAnswer.text), "FAQ_ITEMS answer equals the static FAQ #6 answer");
+  const sec = html.match(/<section class="faq-item" id="does-s1r1us-ai-accept-crypto"[\s\S]*?<\/section>/)[0];
+  const body = sec.match(/<div class="faq-a">([\s\S]*?)<\/div>/)[1];
+  const visible = norm(stripTags(body).replace(/&amp;/g, "&"));
+  assert.equal(norm(item.a), visible, "FAQ_ITEMS answer equals the visible FAQ #6 answer");
 });

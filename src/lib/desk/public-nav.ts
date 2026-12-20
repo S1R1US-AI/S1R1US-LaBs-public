@@ -705,7 +705,7 @@ export const SITEMAP_PAGE_LASTMOD: Record<string, string> = {
   [`${origin}/sponsor-ai-bitcoin-trading-bot/`]: "2026-10-20",
   [`${origin}/labs/`]: "2026-10-20",
   [`${origin}/s1r1us/`]: "2026-10-20",
-  [`${origin}/faq/`]: "2026-10-28",
+  [`${origin}/faq/`]: "2026-12-20",
   [`${origin}/terms/`]: "2026-10-20",
   [`${origin}/privacy/`]: "2026-10-20",
   [`${origin}/copyright-terms/`]: "2026-10-20",
@@ -783,6 +783,11 @@ export const FAQ_ITEMS: { id?: string; q: string; a: string }[] = [
     id: "book-dj-mo-funky",
     q: "BOOK > DJ Mo FuNky for a show today",
     a: "DJ i-B Mo FuNky (Mo FuNky) is the S1R1US.ai system DJ and graphic artist. To book Mo FuNky for a show, start on the BOOK > DJ Mo FuNky page. A direct booking contact is coming soon; until then, listen and follow on Bandcamp and get the S1R1US.ai newsletter for new music releases and DJ i-B Mo FuNky show updates. Book now: BOOK > DJ Mo FuNky for a show today",
+  },
+  {
+    id: "does-s1r1us-ai-accept-crypto",
+    q: "Does S1R1US.ai Accept Crypto?",
+    a: "Yes. S1R1US.ai accepts crypto in two ways: stablecoin payments through Stripe, and direct on-chain payments to our DNSSEC-verified crypto receive addresses. Stripe Stablecoins and Crypto. Stripe Checkout and Stripe Billing subscriptions can accept stablecoins: USDC on Ethereum, Solana, Polygon, Base and Tempo, plus USDP and USDG in the US. Stripe settles these payments automatically in US dollars, and they pay out to the S1R1US.ai business checking account. Direct on-chain crypto. You can also send crypto straight from your own wallet to the S1R1US.ai DNSSEC-verified crypto receive addresses. The official Bitcoin and USDC receive addresses are listed on F33D H0ST1Ng. Official addresses are only on s1r1us.ai, and we never DM addresses. Subscriptions and tokens. A subscription is for faster access, not for a share of bitcoin and not for a token. S1R1U$ is the fake paper token used in S1R1US.ai paper games, such as PR3D1CT10N$ and the paper games on L3AD3R B0ARD. These tokens are for gameplay only. They are not money, not an investment and cannot be cashed out. Paper only. Research and education, not financial advice.",
   },
   {
     id: "future",

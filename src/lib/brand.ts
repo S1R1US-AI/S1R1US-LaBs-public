@@ -535,6 +535,12 @@ export const SITE_IMAGES = [
     pages: ["/faq", "/faq/"],
   },
   {
+    src: "/images/faq/does-s1r1us-ai-accept-crypto-stablecoins-dnssec-verified-gameplay-tokens-hero.jpg",
+    name: seoImgAlt("Does S1R1US.ai Accept Crypto · S1R1US.ai"),
+    caption: seoImgAlt("Does S1R1US.ai accept crypto hero art: stablecoin discs, a verified shield and gold gameplay tokens on matrix rain (AI artwork)"),
+    pages: ["/faq", "/faq/"],
+  },
+  {
     src: "/images/faq/book-dj-mo-funky-show-today-dj-booth-turntables-neon-music-notes.jpg",
     name: seoImgAlt("BOOK > DJ Mo FuNky for a show today · S1R1US.ai"),
     caption: seoImgAlt("An empty DJ booth on a night stage, ready for a show: turntables and a mixer glowing neon green and purple, headphones and rising music notes (AI artwork)"),
