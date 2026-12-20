@@ -1,7 +1,7 @@
 // Static /faq/ page: FAQPage JSON-LD must parse and list the visible FAQ questions in order.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 const html = readFileSync(new URL("../front-door-static/faq/index.html", import.meta.url), "utf8");
 function decode(s) {
@@ -57,4 +57,80 @@ test("Global Uprisings money and surveillance FAQ: hero image, AFP blockquote, 5
   assert.equal([...sec.match(/<ul class="faq-news-links">[\s\S]*?<\/ul>/)[0].matchAll(/<li>/g)].length, 5);
   assert.ok(sec.includes('href="/global-uprisings/#money-and-surveillance"'));
   assert.doesNotMatch(sec, /Broken Soft|Mo FuNky|\b(first|second|third|fourth|fifth|sixth)\b/i);
+});
+
+const CRYPTO_ID = "does-s1r1us-ai-accept-crypto";
+const cryptoSection = () => {
+  const m = html.match(/<section class="faq-item" id="does-s1r1us-ai-accept-crypto"[\s\S]*?<\/section>/);
+  assert.ok(m, "FAQ #6 Does S1R1US.ai Accept Crypto? section present");
+  return m[0];
+};
+
+test("FAQ #6 Does S1R1US.ai Accept Crypto? links the official receive addresses at /f33d/#donate", () => {
+  const sec = cryptoSection();
+  assert.ok(sec.includes('<a href="/f33d/#donate">'), "FAQ #6 keeps the /f33d/#donate link to the official receive addresses");
+  const f33d = readFileSync(new URL("../front-door-static/f33d/index.html", import.meta.url), "utf8");
+  assert.match(f33d, /\sid="donate"/, "f33d page has the id=\"donate\" anchor");
+});
+
+test("FAQ #6 Does S1R1US.ai Accept Crypto? hero keeps its alt text, 1200x630 size and three srcset files", () => {
+  const sec = cryptoSection();
+  const base = "/images/faq/does-s1r1us-ai-accept-crypto-stablecoins-dnssec-verified-gameplay-tokens-hero";
+  const img = sec.match(/<img\b[^>]*>/);
+  assert.ok(img, "FAQ #6 hero img present");
+  const attr = (tag, name) => (tag.match(new RegExp(`\\s${name}="([^"]*)"`)) || [])[1];
+  assert.equal(attr(img[0], "alt"), "Does S1R1US.ai accept crypto hero art: stablecoin discs, a verified shield and gold gameplay tokens on matrix rain.");
+  assert.equal(attr(img[0], "width"), "1200");
+  assert.equal(attr(img[0], "height"), "630");
+  assert.equal(attr(img[0], "src"), `${base}.jpg`);
+  const source = sec.match(/<source\b[^>]*>/);
+  assert.ok(source, "FAQ #6 hero picture source present");
+  assert.equal(attr(source[0], "width"), "1200");
+  assert.equal(attr(source[0], "height"), "630");
+  assert.equal(attr(source[0], "srcset"), `${base}-480.webp 480w, ${base}-960.webp 960w, ${base}.webp 1200w`);
+  for (const f of [`${base}.jpg`, `${base}-480.webp`, `${base}-960.webp`, `${base}.webp`]) {
+    assert.ok(existsSync(new URL(`../front-door-static${f}`, import.meta.url)), `${f} exists`);
+  }
+});
+
+test("every static FAQ FAQPage JSON-LD answer equals its own visible answer (Does S1R1US.ai Accept Crypto? included)", async () => {
+  const { faqVisibleAnswer } = await import("./lib/faq-visible-answer.mjs");
+  const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
+  const nodes = blocks.flatMap((b) => b["@graph"] ?? [b]);
+  const faq = nodes.find((n) => n["@type"] === "FAQPage");
+  const qs = faq.mainEntity;
+  // Two older answers carry visible link rows / report lists that their JSON-LD summarizes; they predate this check.
+  const summarized = new Set(["steve-jobs-hindu-akashic", "global-uprisings-money-surveillance"]);
+  let equal = 0;
+  let crypto = false;
+  for (const q of qs) {
+    const id = String(q.url || "").split("#")[1];
+    if (summarized.has(id)) continue;
+    const a = Array.isArray(q.acceptedAnswer) ? q.acceptedAnswer[0] : q.acceptedAnswer;
+    const ld = (a?.text || "").replace(/\s+/g, " ").trim();
+    const { text: vis, how } = faqVisibleAnswer(html, q, qs);
+    assert.equal(vis, ld, `FAQ answer is not equal to its visible text: ${q.name} (${how})`);
+    if (id === CRYPTO_ID) crypto = true;
+    equal++;
+  }
+  assert.ok(crypto, "Does S1R1US.ai Accept Crypto? answer checked");
+  assert.equal(equal, qs.length - summarized.size);
+});
+
+
+test("FAQ #6 Does S1R1US.ai Accept Crypto? says a subscription is not for a token, matching the live 7-B0T subscription FAQ", () => {
+  const sec = cryptoSection();
+  const blocks = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
+  const faq = blocks.flatMap((b) => b["@graph"] ?? [b]).find((n) => n["@type"] === "FAQPage");
+  const ld = faq.mainEntity.find((q) => String(q.url || "").endsWith("#does-s1r1us-ai-accept-crypto")).acceptedAnswer.text;
+  const nav = readFileSync(new URL("../src/lib/desk/public-nav.ts", import.meta.url), "utf8");
+  const at = nav.indexOf('id: "does-s1r1us-ai-accept-crypto",');
+  assert.ok(at > 0, "FAQ_ITEMS entry present");
+  const item = nav.slice(at, nav.indexOf("\n  },", at));
+  const line = "A subscription is for faster access, not for a share of bitcoin and not for a token.";
+  for (const [label, text] of [["visible FAQ #6", sec], ["FAQ #6 JSON-LD", ld], ["FAQ_ITEMS", item]]) {
+    assert.ok(text.includes(line), `${label} carries the not-for-a-token subscription line`);
+    assert.doesNotMatch(text, /10,000 free S1R1U\$|subscribes gets|Subscription benefit/, `${label} promises no subscription token reward`);
+  }
+  assert.ok(html.includes("not for a share of bitcoin and not for a token."), "live 7-B0T subscription FAQ keeps its not-for-a-token wording");
 });
