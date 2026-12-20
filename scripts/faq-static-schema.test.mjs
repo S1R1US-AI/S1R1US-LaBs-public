@@ -78,7 +78,15 @@ test("FAQ #6 Does S1R1US.ai Accept Crypto? hero keeps its alt text, 1200x630 siz
   const base = "/images/faq/does-s1r1us-ai-accept-crypto-stablecoins-dnssec-verified-gameplay-tokens-hero";
   const img = sec.match(/<img\b[^>]*>/);
   assert.ok(img, "FAQ #6 hero img present");
-  const attr = (tag, name) => (tag.match(new RegExp(`\\s${name}="([^"]*)"`)) || [])[1];
+  // Plain string lookup (no RegExp built from a variable): finds the attribute inside one tag.
+  const attr = (tag, name) => {
+    const key = ` ${name}="`;
+    const at = tag.indexOf(key);
+    if (at < 0) return undefined;
+    const start = at + key.length;
+    const end = tag.indexOf('"', start);
+    return end < 0 ? undefined : tag.slice(start, end);
+  };
   assert.equal(attr(img[0], "alt"), "Does S1R1US.ai accept crypto hero art: stablecoin discs, a verified shield and gold gameplay tokens on matrix rain.");
   assert.equal(attr(img[0], "width"), "1200");
   assert.equal(attr(img[0], "height"), "630");
@@ -132,5 +140,13 @@ test("FAQ #6 Does S1R1US.ai Accept Crypto? says a subscription is not for a toke
     assert.ok(text.includes(line), `${label} carries the not-for-a-token subscription line`);
     assert.doesNotMatch(text, /10,000 free S1R1U\$|subscribes gets|Subscription benefit/, `${label} promises no subscription token reward`);
   }
-  assert.ok(html.includes("not for a share of bitcoin and not for a token."), "live 7-B0T subscription FAQ keeps its not-for-a-token wording");
+  // Scoped to the 7-B0T subscription answer itself (visible section and its JSON-LD question),
+  // so FAQ #6's own copy of the phrase cannot keep this check green if the 7-B0T answer changes.
+  const phrase = "not for a share of bitcoin and not for a token.";
+  const bot7 = html.match(/<section class="faq-item" id="bot7-saas"[\s\S]*?<\/section>/);
+  assert.ok(bot7, "live 7-B0T subscription FAQ section present");
+  assert.ok(bot7[0].includes(phrase), "live 7-B0T subscription FAQ keeps its not-for-a-token wording");
+  const bot7Ld = faq.mainEntity.find((q) => String(q.url || "").endsWith("#bot7-saas"));
+  assert.ok(bot7Ld, "live 7-B0T subscription FAQ JSON-LD question present");
+  assert.ok(String(bot7Ld.acceptedAnswer.text).includes(phrase), "live 7-B0T subscription FAQ JSON-LD keeps its not-for-a-token wording");
 });
