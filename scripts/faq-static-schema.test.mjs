@@ -36,9 +36,9 @@ test("static FAQ JSON-LD parses and has a FAQPage published by SAI Citizens Unit
   assert.ok(faq.mainEntity.slice(0, WIU).every((q) => /#faq-wiu-/.test(q.url)));
   assert.equal(faq.mainEntity[WIU].name, "What exactly is DMT and plant Medicine?");
   // Reorder 2026-10-18 (+ #6 Steve Jobs / Hindu / Akashic 2026-10-19): Future, Copyright, Book a DJ, L00K wh0 is W0K3 N0w, Jobs/Akashic, Meet the HUmAns, Cosmic C0D3, Sensei, Legal, L3AD3R B0ARD, SUP3R B0WL, W0rLd CUP, Escape the MATRIX.
-  assert.deepEqual(faq.mainEntity.slice(WIU + 1, WIU + 15).map((q) => q.url.split("#")[1]), ["future", "copyright-policy", "book-dj-mo-funky", "look-who-is-woke-now", "steve-jobs-hindu-akashic", "meet-the-humans", "contact-team", "cosmic-c0d3", "sense1-engineering", "legal-requirements", "gm-board", "super-bowl", "world-cup", "escape-the-matrix"]);
+  assert.deepEqual(faq.mainEntity.slice(WIU + 1, WIU + 16).map((q) => q.url.split("#")[1]), ["future", "copyright-policy", "book-dj-mo-funky", "does-s1r1us-ai-accept-crypto", "look-who-is-woke-now", "steve-jobs-hindu-akashic", "meet-the-humans", "contact-team", "cosmic-c0d3", "sense1-engineering", "legal-requirements", "gm-board", "super-bowl", "world-cup", "escape-the-matrix"]);
   // #16, right after the slot-15 featured row (DMT + Dr1pped tiles) and before the games entries.
-  assert.deepEqual(faq.mainEntity.slice(WIU + 15, WIU + 17).map((q) => q.url.split("#")[1]), ["global-uprisings-money-surveillance", "call-out-welcome"]);
+  assert.deepEqual(faq.mainEntity.slice(WIU + 16, WIU + 18).map((q) => q.url.split("#")[1]), ["global-uprisings-money-surveillance", "call-out-welcome"]);
   assert.deepEqual(faq.mainEntity.slice(-3).map((q) => q.url.split("#")[1]), ["disclaimer", "terms", "privacy"]);
 });
 

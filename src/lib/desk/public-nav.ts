@@ -705,7 +705,7 @@ export const SITEMAP_PAGE_LASTMOD: Record<string, string> = {
   [`${origin}/sponsor-ai-bitcoin-trading-bot/`]: "2026-10-20",
   [`${origin}/labs/`]: "2026-10-20",
   [`${origin}/s1r1us/`]: "2026-10-20",
-  [`${origin}/faq/`]: "2026-10-28",
+  [`${origin}/faq/`]: "2026-12-20",
   [`${origin}/terms/`]: "2026-10-20",
   [`${origin}/privacy/`]: "2026-10-20",
   [`${origin}/copyright-terms/`]: "2026-10-20",
