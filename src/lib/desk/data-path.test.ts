@@ -16,9 +16,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DESK_STATE_DIR_NAME,
   dataDirSetting,
@@ -41,12 +41,27 @@ import {
   writeDeskFile,
 } from "./data-path.ts";
 
+// The private fallback state folder lives in the working directory, so this file works from its
+// own private folder and never writes the state folder into the source tree.
+const START_CWD = process.cwd();
+const WORK_CWD = mkdtempSync(join(tmpdir(), "desk-state-cwd-"));
+chmodSync(WORK_CWD, 0o700);
+process.chdir(WORK_CWD);
+process.on("exit", () => {
+  try {
+    process.chdir(START_CWD);
+    rmSync(WORK_CWD, { recursive: true, force: true });
+  } catch {
+    /* best effort */
+  }
+});
+
 const saved = {
   NODE_ENV: process.env.NODE_ENV,
   DESK_TEST_DATA_DIR: process.env.DESK_TEST_DATA_DIR,
 };
 const fakeData = "/srv/fake-desk-data";
-const fallback = (name: string) => join(tmpdir(), DESK_STATE_DIR_NAME, name);
+const fallback = (name: string) => deskStateFile(name);
 const SHARED = [`${fakeData}/board-wager.json`, fallback("board-wager.json")];
 
 function setEnv(nodeEnv: string | undefined, dir: string | undefined) {
@@ -276,6 +291,7 @@ describe("planted temp files do not override desk state", () => {
       const res = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", child], {
         encoding: "utf8",
         timeout: 60_000,
+        cwd: tmp,
         env,
       });
       if (res.status !== 0) {
@@ -305,5 +321,568 @@ describe("planted temp files do not override desk state", () => {
 
   it("control: the same rows in a safe state folder are read, so the checks above are meaningful", () => {
     runChild("control", false);
+  });
+});
+
+describe("private fallback state folder", () => {
+  const gateUrl = () => JSON.stringify(pathToFileURL(fileURLToPath(new URL("./agent-gate.ts", import.meta.url))).href);
+  const hooks = fileURLToPath(new URL("../../../scripts/test-ts-alias-hooks.mjs", import.meta.url));
+
+  function childEnv() {
+    const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "production" };
+    delete env.DESK_TEST_DATA_DIR;
+    delete env[dataDirSetting];
+    delete env.NODE_TEST_CONTEXT;
+    return env;
+  }
+
+  function runGate(cwd: string, body: string, extra: NodeJS.ProcessEnv = {}) {
+    const script = `const g = await import(${gateUrl()}); ${body}`;
+    return spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+      { encoding: "utf8", timeout: 60_000, cwd, env: { ...childEnv(), ...extra } },
+    );
+  }
+
+  function freshCwd(tag: string) {
+    const d = mkdtempSync(join(tmpdir(), `desk-state-${tag}-`));
+    chmodSync(d, 0o700);
+    return d;
+  }
+
+  it("is one fixed folder inside the working directory, the same for every process, and not in the temp dir", () => {
+    const dir = deskStateDir();
+    assert.equal(dir, join(process.cwd(), DESK_STATE_DIR_NAME));
+    assert.equal(basename(dir), DESK_STATE_DIR_NAME);
+    assert.notEqual(dirname(dir), tmpdir().replace(/\/+$/, ""), "not inside the temp dir");
+    assert.equal(deskStateDir(), dir, "the same process reuses its one folder");
+    assert.equal(deskStateFile("desk-feed-audit.json"), join(dir, "desk-feed-audit.json"));
+
+    const made = freshCwd("other");
+    try {
+      const res = runGate(made, `const m = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL("./data-path.ts", import.meta.url))).href)}); process.stdout.write(m.deskStateDir());`);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), join(made, DESK_STATE_DIR_NAME), "another process uses the fixed folder in its working directory");
+      const again = runGate(made, `const m = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL("./data-path.ts", import.meta.url))).href)}); process.stdout.write(m.deskStateDir());`);
+      assert.equal(again.stdout.trim(), res.stdout.trim(), "a later process finds the same folder");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a closed gate closed after a restart in a fresh process with the data folder setting unset", () => {
+    const made = freshCwd("restart");
+    try {
+      const first = runGate(
+        made,
+        `g.setAgentComm(false); process.stdout.write(String(g.isAgentCommOpen()));`,
+      );
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), "false", "the gate closes in the first process");
+      const st = lstatSync(join(made, DESK_STATE_DIR_NAME));
+      assert.equal(st.mode & 0o777, 0o700, "the saved state folder is private");
+      const second = runGate(made, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), "false", "a closed gate stays closed after the restart");
+      const third = runGate(made, `g.setAgentComm(true);`);
+      assert.equal(third.status, 0, third.stderr);
+      const fourth = runGate(made, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(fourth.stdout.trim(), "true", "an opened gate stays open after the restart");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  const CLOSED = JSON.stringify({ externalAgents: false, closedAt: "2026-12-15T00:00:00.000Z", openedAt: null, inviteBatchAt: null, inviteCount: 0 });
+  const OPENED = JSON.stringify({ externalAgents: true, closedAt: null, openedAt: "2026-12-15T00:00:00.000Z", inviteBatchAt: null, inviteCount: 0 });
+
+  function runGateIn(cwd: string, tmp: string, body: string) {
+    return runGate(cwd, body, { TMPDIR: tmp });
+  }
+
+  function oldFixed(tmp: string, body: string, mode = 0o700) {
+    const d = join(tmp, DESK_STATE_DIR_NAME);
+    mkdirSync(d, { mode: 0o700 });
+    writeFileSync(join(d, "agent-gate.json"), body, { mode: 0o600 });
+    chmodSync(d, mode);
+    return d;
+  }
+
+  function oldPerProcess(tmp: string, body: string) {
+    const parent = mkdtempSync(join(tmp, `${DESK_STATE_DIR_NAME}-`));
+    chmodSync(parent, 0o700);
+    const d = join(parent, DESK_STATE_DIR_NAME);
+    mkdirSync(d, { mode: 0o700 });
+    writeFileSync(join(d, "agent-gate.json"), body, { mode: 0o600 });
+    return d;
+  }
+
+  for (const kind of ["fixed", "per-process"]) {
+    it(`carries over a closed gate saved in the earlier ${kind} temp folder`, () => {
+      const made = freshCwd(`carry-${kind}`);
+      const tmp = freshCwd(`carry-tmp-${kind}`);
+      try {
+        if (kind === "fixed") oldFixed(tmp, CLOSED);
+        else oldPerProcess(tmp, CLOSED);
+        const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout.trim(), "false", "a gate closed at the earlier location stays closed");
+        // Saving afterwards writes the current folder, and a later process reads it there.
+        const save = runGateIn(made, tmp, `g.noteInviteBatch(0);`);
+        assert.equal(save.status, 0, save.stderr);
+        assert.equal(readFileSync(join(made, DESK_STATE_DIR_NAME, "agent-gate.json"), "utf8").includes('"externalAgents":false'), true);
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("keeps the gate closed when one earlier copy says closed and another says open", () => {
+    const made = freshCwd("carry-mixed");
+    const tmp = freshCwd("carry-mixed-tmp");
+    try {
+      oldFixed(tmp, OPENED);
+      oldPerProcess(tmp, CLOSED);
+      const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "false");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores an earlier closed gate in a folder others can read, or reached through a symlink", () => {
+    for (const kind of ["open-mode", "symlink"]) {
+      const made = freshCwd(`carry-bad-${kind}`);
+      const tmp = freshCwd(`carry-bad-tmp-${kind}`);
+      try {
+        if (kind === "open-mode") {
+          oldFixed(tmp, CLOSED, 0o755);
+        } else {
+          const real = join(tmp, "elsewhere");
+          mkdirSync(real, { mode: 0o700 });
+          writeFileSync(join(real, "agent-gate.json"), CLOSED, { mode: 0o600 });
+          symlinkSync(real, join(tmp, DESK_STATE_DIR_NAME));
+        }
+        const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout.trim(), "true", `${kind}: an earlier folder that fails its checks is not read`);
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("lets the current folder decide once it exists, even when an earlier folder says closed", () => {
+    const made = freshCwd("carry-current");
+    const tmp = freshCwd("carry-current-tmp");
+    try {
+      oldFixed(tmp, CLOSED);
+      const opened = runGateIn(made, tmp, `g.setAgentComm(true);`);
+      assert.equal(opened.status, 0, opened.stderr);
+      const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(res.stdout.trim(), "true", "the saved current state wins over the earlier folder");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("reads an earlier closed gate when the current folder exists without a gate file", () => {
+    const made = freshCwd("carry-empty-current");
+    const tmp = freshCwd("carry-empty-current-tmp");
+    try {
+      oldFixed(tmp, CLOSED);
+      mkdirSync(join(made, DESK_STATE_DIR_NAME), { mode: 0o700 });
+      chmodSync(join(made, DESK_STATE_DIR_NAME), 0o700);
+      const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "false", "an empty current folder does not hide the earlier closed gate");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  const dataPathUrl = () => JSON.stringify(pathToFileURL(fileURLToPath(new URL("./data-path.ts", import.meta.url))).href);
+  const otherStoreSave = `const dp = await import(${dataPathUrl()}); dp.writeDeskFile(dp.deskStateFile("agent-waitlist.json"), "[]");`;
+
+  it("keeps an earlier closed gate closed after another store made the current folder first", () => {
+    const made = freshCwd("carry-other-store");
+    const tmp = freshCwd("carry-other-store-tmp");
+    try {
+      oldFixed(tmp, CLOSED);
+      const other = runGateIn(made, tmp, otherStoreSave);
+      assert.equal(other.status, 0, other.stderr);
+      assert.equal(lstatSync(join(made, DESK_STATE_DIR_NAME)).isDirectory(), true, "the other store made the folder");
+      const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "false", "a fresh process still reads the gate as closed");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("saves a carried-over closed gate into the current folder, so it survives the earlier folder going away", () => {
+    const made = freshCwd("carry-forward");
+    const tmp = freshCwd("carry-forward-tmp");
+    try {
+      oldFixed(tmp, CLOSED);
+      const first = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(first.stdout.trim(), "false");
+      const saved = join(made, DESK_STATE_DIR_NAME, "agent-gate.json");
+      assert.equal(readFileSync(saved, "utf8").includes('"externalAgents":false'), true, "the closed copy is now in the current folder");
+      assert.equal(lstatSync(saved).mode & 0o777, 0o600);
+      rmSync(join(tmp, DESK_STATE_DIR_NAME), { recursive: true, force: true });
+      const second = runGateIn(made, tmp, otherStoreSave + `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), "false", "the closed gate outlives the earlier copy");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("does not save an earlier open gate into the current folder", () => {
+    const made = freshCwd("carry-open-not-saved");
+    const tmp = freshCwd("carry-open-not-saved-tmp");
+    try {
+      oldFixed(tmp, OPENED);
+      const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(res.stdout.trim(), "true");
+      assert.throws(() => lstatSync(join(made, DESK_STATE_DIR_NAME)), { code: "ENOENT" }, "reading an earlier open gate creates nothing");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  for (const kind of ["open-mode", "symlink"]) {
+    it(`never bypasses a current folder that fails its checks (${kind}) and writes nothing into it`, () => {
+      const made = freshCwd(`carry-unsafe-${kind}`);
+      const tmp = freshCwd(`carry-unsafe-tmp-${kind}`);
+      const other = freshCwd(`carry-unsafe-target-${kind}`);
+      try {
+        oldFixed(tmp, OPENED);
+        const cur = join(made, DESK_STATE_DIR_NAME);
+        if (kind === "open-mode") {
+          mkdirSync(cur, { mode: 0o700 });
+          chmodSync(cur, 0o755);
+        } else {
+          symlinkSync(other, cur);
+        }
+        const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout.trim(), "false", "an unsafe current folder reads closed");
+        assert.deepEqual(readdirSync(kind === "symlink" ? other : cur), [], "nothing was written into the unsafe folder");
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("ignores an earlier closed gate file that others can write, or that is a symlink", () => {
+    for (const kind of ["group-writable", "world-writable", "symlink"]) {
+      const made = freshCwd(`carry-file-${kind}`);
+      const tmp = freshCwd(`carry-file-tmp-${kind}`);
+      try {
+        const dir = oldFixed(tmp, CLOSED);
+        const file = join(dir, "agent-gate.json");
+        if (kind === "symlink") {
+          const real = join(tmp, "real-gate.json");
+          writeFileSync(real, CLOSED, { mode: 0o600 });
+          rmSync(file);
+          symlinkSync(real, file);
+        } else if (kind === "group-writable") {
+          chmodSync(file, 0o620);
+        } else {
+          chmodSync(file, 0o602);
+        }
+        const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout.trim(), "true", `${kind}: an earlier gate file that fails its checks is not read`);
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
+  // process.getuid is replaced in the child so only the named function sees a different owner id.
+  // The folder and parent checks keep the real id, so only the file owner check is under test.
+  const otherOwnerFor = (fn: string) =>
+    `const realUid = process.getuid.bind(process); process.getuid = () => (new Error().stack.split(String.fromCharCode(10))[3] ?? "").includes("${fn}") ? realUid() + 1 : realUid();`;
+
+  it("ignores an earlier closed gate file owned by someone else", () => {
+    const made = freshCwd("carry-file-owner");
+    const tmp = freshCwd("carry-file-owner-tmp");
+    try {
+      oldFixed(tmp, CLOSED);
+      const res = runGateIn(made, tmp, otherOwnerFor("readEarlierFile") + `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "true", "an earlier file with another owner is not read");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a saved state file owned by someone else, and reads the same file with the real owner", () => {
+    const made = freshCwd("state-file-owner");
+    try {
+      const body = [
+        "const dp = await import(" + dataPathUrl() + ");",
+        'const f = dp.deskStateFile("agent-gate.json");',
+        'dp.writeDeskFile(f, "[]");',
+        'let out = dp.readDeskFile(f) === "[]" ? "read" : "bad";',
+        otherOwnerFor("readDeskFile"),
+        'try { dp.readDeskFile(f); out += " readable"; } catch (e) { out += " " + e.message; }',
+        "process.stdout.write(out);",
+      ].join(" ");
+      const res = runGate(made, body);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "read desk state file has the wrong owner");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  it("does not report a gate as open when opening it could not be saved", () => {
+    const made = freshCwd("open-unsaved");
+    try {
+      const res = runGate(
+        made,
+        [
+          'const fs = await import("node:fs");',
+          "g.setAgentComm(false);",
+          "fs.chmodSync(" + JSON.stringify(DESK_STATE_DIR_NAME) + ", 0o777);",
+          'let name = "none";',
+          "try { g.setAgentComm(true); } catch (e) { name = e.name; }",
+          'process.stdout.write(name + " " + String(g.isAgentCommOpen()));',
+        ].join(" "),
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "AgentGateSaveError false", "a failed open keeps the gate closed in this process");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  it("D1: fails closed when fallback dir becomes untrusted after cached OPEN", () => {
+    const made = freshCwd("d1-untrusted");
+    try {
+      const res = runGate(
+        made,
+        [
+          'const fs = await import("node:fs");',
+          "g.setAgentComm(true);",
+          "const before = g.isAgentCommOpen();",
+          "fs.chmodSync(" + JSON.stringify(DESK_STATE_DIR_NAME) + ", 0o777);",
+          "const after = g.isAgentCommOpen();",
+          'process.stdout.write(String(before) + " " + String(after));',
+        ].join(" "),
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "true false");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  it("D2: an unsaved close on a read-only folder is not overwritten by a readable OPEN file", () => {
+    const made = freshCwd("d2-ro-close");
+    try {
+      const res = runGate(
+        made,
+        [
+          'const fs = await import("node:fs");',
+          "g.setAgentComm(true);",
+          "fs.chmodSync(" + JSON.stringify(join(made, "agent-gate.json")) + ", 0o400);",
+          "fs.chmodSync(" + JSON.stringify(made) + ", 0o500);", "fs.chmodSync(" + JSON.stringify(DESK_STATE_DIR_NAME) + ", 0o777);",
+          'let name = "none";',
+          "try { g.setAgentComm(false); } catch (e) { name = e.name; }",
+          "const after = g.isAgentCommOpen();",
+          "fs.chmodSync(" + JSON.stringify(made) + ", 0o700);", "fs.chmodSync(" + JSON.stringify(DESK_STATE_DIR_NAME) + ", 0o700);",
+          "fs.chmodSync(" + JSON.stringify(join(made, "agent-gate.json")) + ", 0o600);",
+          'process.stdout.write(name + " " + String(after));',
+        ].join(" "),
+        { [dataDirSetting]: made },
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "AgentGateSaveError false");
+    } finally {
+      chmodSync(made, 0o700);
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves no folder in the temp dir when a process starts, saves and exits", () => {
+    const made = freshCwd("no-temp");
+    const tmp = freshCwd("no-temp-tmp");
+    try {
+      const a = runGateIn(made, tmp, `g.setAgentComm(false);`);
+      assert.equal(a.status, 0, a.stderr);
+      const b = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(b.stdout.trim(), "false");
+      assert.deepEqual(readdirSync(tmp), [], "no per-process folder is left in the temp dir");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("a fresh start with nothing saved still uses the default open gate", () => {
+    const made = freshCwd("fresh");
+    try {
+      const res = runGate(made, `process.stdout.write(String(g.isAgentCommOpen()));`);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "true");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  for (const mask of [0o027, 0o077, 0o277, 0o377]) {
+    it(`saves and restores a closed gate under umask 0${mask.toString(8)}`, () => {
+      const made = freshCwd(`umask${mask.toString(8)}`);
+      try {
+        const oct = `0o${mask.toString(8)}`;
+        const first = runGate(
+          made,
+          `process.umask(${oct}); g.setAgentComm(false); process.stdout.write(String(g.isAgentCommOpen()));`,
+        );
+        assert.equal(first.status, 0, first.stderr);
+        assert.equal(first.stdout.trim(), "false");
+        const st = lstatSync(join(made, DESK_STATE_DIR_NAME));
+        assert.equal(st.mode & 0o777, 0o700, "the state folder is 0700 even under a strict umask");
+        const second = runGate(made, `process.umask(${oct}); process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(second.status, 0, second.stderr);
+        assert.equal(second.stdout.trim(), "false", "the closed gate survives the restart under the strict umask");
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("reports a gate change as not saved when the state folder cannot be written", () => {
+    const made = freshCwd("unsaved");
+    try {
+      mkdirSync(join(made, DESK_STATE_DIR_NAME), { mode: 0o700 });
+      chmodSync(join(made, DESK_STATE_DIR_NAME), 0o777);
+      const res = runGate(
+        made,
+        'let name = "none"; try { g.setAgentComm(false); } catch (e) { name = e.name; } process.stdout.write(name);',
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "AgentGateSaveError", "the failed save reaches the caller");
+      assert.ok(res.stderr.includes("gate change was not saved"), "the failed save is logged");
+      assert.ok(!res.stderr.includes(made), "the log does not include the folder path");
+      assert.equal(lstatSync(join(made, DESK_STATE_DIR_NAME)).mode & 0o777, 0o777, "the open folder is not repaired");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  for (const parentMode of [0o777, 0o707, 0o770]) {
+    it(`does not trust a saved open gate when the parent folder is mode 0${parentMode.toString(8)}`, () => {
+      const made = freshCwd(`parent${parentMode.toString(8)}`);
+      try {
+        const opened = runGate(made, `g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(opened.status, 0, opened.stderr);
+        assert.equal(opened.stdout.trim(), "true");
+        chmodSync(made, parentMode);
+        const res = runGate(
+          made,
+          'const open = String(g.isAgentCommOpen()); let name = "none"; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(open + " " + name);',
+        );
+        chmodSync(made, 0o700);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout.trim(), "false AgentGateSaveError", "an unsafe parent fails closed and the save is reported as failed");
+        const back = runGate(made, `process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(back.stdout.trim(), "true", "the saved open gate is read again once the parent is private");
+      } finally {
+        chmodSync(made, 0o700);
+        rmSync(made, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const parentMode of [0o777, 0o770]) {
+    it(`reads closed when the working folder is mode 0${parentMode.toString(8)} even if an earlier temp folder holds an open gate`, () => {
+      const made = freshCwd(`carry-parent${parentMode.toString(8)}`);
+      const tmp = freshCwd(`carry-parent-tmp${parentMode.toString(8)}`);
+      try {
+        oldFixed(tmp, OPENED);
+        const control = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+        assert.equal(control.status, 0, control.stderr);
+        assert.equal(control.stdout.trim(), 'true', 'control: the earlier open gate is carried over while the working folder is private');
+        chmodSync(made, parentMode);
+        const res = runGateIn(made, tmp, `process.stdout.write(String(g.isAgentCommOpen()));`);
+        chmodSync(made, 0o700);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout.trim(), 'false', 'an unsafe working folder does not carry over the earlier open gate');
+      } finally {
+        chmodSync(made, 0o700);
+        rmSync(made, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('keeps the state folder from the first lookup after the working folder changes', () => {
+    const first = freshCwd('chdir-first');
+    const later = freshCwd('chdir-later');
+    try {
+      const planted = join(first, DESK_STATE_DIR_NAME);
+      mkdirSync(planted, { mode: 0o700 });
+      writeFileSync(join(planted, 'agent-gate.json'), OPENED, { mode: 0o600 });
+      chmodSync(planted, 0o700);
+      chmodSync(first, 0o777);
+      const body = [
+        'const dp = await import(' + dataPathUrl() + ');',
+        'const before = dp.deskStateDir();',
+        'process.chdir(' + JSON.stringify(later) + ');',
+        'const after = dp.deskStateDir();',
+        'process.stdout.write([before, after, String(g.isAgentCommOpen())].join(String.fromCharCode(10)));',
+      ].join(' ');
+      const res = runGate(first, body);
+      chmodSync(first, 0o700);
+      assert.equal(res.status, 0, res.stderr);
+      const [before, after, open] = res.stdout.trim().split(String.fromCharCode(10));
+      assert.equal(before, planted, 'the first lookup uses the starting working folder');
+      assert.equal(after, planted, 'a later lookup still uses the starting working folder');
+      assert.equal(open, 'false', 'the unsafe starting folder still decides after the working folder changes');
+    } finally {
+      chmodSync(first, 0o700);
+      rmSync(first, { recursive: true, force: true });
+      rmSync(later, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a saved open gate open in this process when the saved file disappears afterwards', () => {
+    const made = freshCwd('open-then-missing');
+    const tmp = freshCwd('open-then-missing-tmp');
+    try {
+      const body = [
+        'const fs = await import("node:fs");',
+        'g.setAgentComm(false);',
+        'g.setAgentComm(true);',
+        'fs.rmSync(' + JSON.stringify(join(DESK_STATE_DIR_NAME, 'agent-gate.json')) + ');',
+        'process.stdout.write(String(g.isAgentCommOpen()));',
+      ].join(' ');
+      const res = runGateIn(made, tmp, body);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), 'true', 'a successful open stays open in memory after the saved file is removed');
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

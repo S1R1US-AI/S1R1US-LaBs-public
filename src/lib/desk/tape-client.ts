@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { DESK_POLL_MS, RELOAD_FORCE_MS } from "./poll";
 import { fetchDesk, rebuildDesk } from "./desk-rpc";
 import { forceRefreshToken } from "./auth-guards";
+import { sameTape } from "./tape-compare";
 import type { DeskSnapshot } from "./types";
 
 const STORE = "s1r1us-desk-snap-v3";
@@ -31,22 +32,6 @@ export function tapeNeedsFill(s: DeskSnapshot | null) {
   const dats = s.capital?.dats?.length ?? 0;
   const strat = (s.strategy?.products ?? []).filter((p) => (p.points?.length ?? 0) > 2 || p.change6m != null).length;
   return bars < 3 || curve < 8 || cpi < 6 || m2n < 6 || stables < 1 || holders < 5 || news < 3 || dats < 3 || strat < 1;
-}
-
-function richness(s: DeskSnapshot) {
-  return [
-    (s.capital.bars ?? []).filter((b) => b.usd != null).length,
-    s.capital.dats.length,
-    s.holders.holders.length,
-    s.headlines.length,
-    s.filings.length,
-    s.macro.tbill.last ?? "",
-    s.macro.m2.last ?? "",
-    s.macro.cpiYoy.points.length,
-    s.macro.stables.length,
-    s.quotes.length,
-    s.candles.length,
-  ].join("|");
 }
 
 function lastPullAt() {
@@ -111,24 +96,8 @@ function writeStored(s: DeskSnapshot) {
   }
 }
 
-function tapeKey(s: DeskSnapshot) {
-  const last = s.candles[s.candles.length - 1];
-  return [
-    s.btc.price,
-    s.rsi14,
-    s.fearGreed?.value ?? "",
-    s.candles.length,
-    last?.t ?? "",
-    last?.close ?? "",
-    s.positioning.longShort ?? "",
-    s.positioning.fundingRate ?? "",
-    s.capital.etfFlow ?? "",
-    s.asia.kimchiPct ?? "",
-  ].join("|");
-}
-
 function emit(s: DeskSnapshot | null) {
-  if (s && memory && tapeKey(s) === tapeKey(memory) && richness(s) === richness(memory)) {
+  if (s && memory && sameTape(s, memory)) {
     memory = s;
     writeStored(s);
     return;
@@ -227,6 +196,14 @@ export function isDeskPollLive() {
   return !pollPaused;
 }
 
+/** Calls fn with every tape the client passes on. Returns the function that stops it. */
+export function subscribeDeskTape(fn: (s: DeskSnapshot | null) => void): () => void {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+
 export function useDeskTape() {
   const [snap, setSnap] = useState<DeskSnapshot | null>(() => peekDeskTape());
   const [err, setErr] = useState<string | null>(null);
@@ -237,7 +214,7 @@ export function useDeskTape() {
   const [live, setLiveState] = useState(true);
 
   useEffect(() => {
-    listeners.add(setSnap);
+    const stopTape = subscribeDeskTape(setSnap);
     liveListeners.add(setLiveState);
     const had = peekDeskTape();
     const stop = window.setTimeout(() => setLoading(false), 5_000);
@@ -260,7 +237,7 @@ export function useDeskTape() {
       void Promise.resolve().then(() => setLoading(false));
     }
     return () => {
-      listeners.delete(setSnap);
+      stopTape();
       liveListeners.delete(setLiveState);
     };
   }, []);

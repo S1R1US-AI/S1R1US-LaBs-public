@@ -1,7 +1,7 @@
 /** L3AD3R B0ARD paper wagers. Server-only. Never escrow. Never mix with official BTC stack. */
 
 import { randomBytes } from "node:crypto";
-import { deskStorePaths, readDeskFile, writeDeskFile } from "./data-path.ts";
+import { deskStorePaths, readDeskFile, readEarlierDeskState, writeDeskFile } from "./data-path.ts";
 import { limitFromEnv } from "./limit-env.ts";
 
 export const WAGER_MIN_USD = 1;
@@ -272,6 +272,22 @@ function load(): Store {
       };
     } catch {
       /* next */
+    }
+  }
+  for (const text of readEarlierDeskState("board-wager.json")) {
+    try {
+      const j = JSON.parse(text) as Store;
+      const migrated: Store = {
+        live: j.live !== false,
+        pausedAt: j.pausedAt ?? null,
+        bets: Array.isArray(j.bets) ? j.bets.slice(0, BET_CAP) : [],
+        rounds: Array.isArray(j.rounds) ? j.rounds.slice(0, ROUND_CAP) : [],
+        sleeves: j.sleeves && typeof j.sleeves === "object" ? j.sleeves : {},
+      };
+      save(migrated);
+      return migrated;
+    } catch {
+      /* corrupt earlier copy */
     }
   }
   return { ...EMPTY, sleeves: {} };

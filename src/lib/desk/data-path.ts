@@ -14,13 +14,14 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
 export function testDataDir(): string {
@@ -43,7 +44,7 @@ export function dataPath(path: string): string {
 /** Name of the host's private env setting that holds the durable desk data folder. */
 export const dataDirSetting = "S1R1US_DATA_DIR";
 
-/** Folder name for the private fallback state directory under the process temp dir. */
+/** Folder name for the private fallback state directory inside the app working directory. */
 export const DESK_STATE_DIR_NAME = "s1r1us-desk-state";
 
 /**
@@ -89,9 +90,34 @@ function storeFileName(name: string): string {
   return base;
 }
 
-/** Absolute path of the private fallback state directory (not created yet). */
+let fixedStateDir: string | undefined;
+
+/**
+ * Absolute path of the private fallback state directory (not created yet).
+ * It is one fixed folder inside the app working directory, not in the shared temp dir, so every
+ * process started from the same working directory finds the state saved by the process before it.
+ * The working directory is fixed on the first call. The folder and its parent keep their own
+ * safety checks (see deskStateParentIsSafe).
+ */
 export function deskStateDir(): string {
-  return join(tmpdir(), DESK_STATE_DIR_NAME);
+  if (!fixedStateDir) fixedStateDir = join(resolve("."), DESK_STATE_DIR_NAME);
+  return fixedStateDir;
+}
+
+/**
+ * True only when the folder that holds the fallback state directory is a real directory (not a
+ * symlink) that no group or other user can write. In a folder others can write, another user could
+ * plant or swap the state folder between processes, so the fallback is not trusted there.
+ */
+export function deskStateParentIsSafe(): boolean {
+  let st;
+  try {
+    st = lstatSync(dirname(deskStateDir()));
+  } catch {
+    return false;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  return (st.mode & 0o022) === 0;
 }
 
 /** Private fallback copy of one desk file, inside the state directory. */
@@ -104,6 +130,9 @@ export function deskStateFile(name: string): string {
  * a folder owned by anyone else, or a folder with any group or other access.
  */
 export function ensureDeskStateDir(): string {
+  if (!deskStateParentIsSafe()) {
+    throw new Error("desk state parent folder is not private");
+  }
   const dir = deskStateDir();
   let st;
   try {
@@ -227,6 +256,7 @@ function inDeskStateDir(path: string): boolean {
  * Any other state, including a missing folder, is false, so readers skip the fallback copy.
  */
 export function deskStateDirIsSafe(): boolean {
+  if (!deskStateParentIsSafe()) return false;
   let st;
   try {
     st = lstatSync(deskStateDir());
@@ -273,4 +303,104 @@ export function deskFileReadable(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * True when the private fallback folder exists but cannot be trusted: its parent fails
+ * deskStateParentIsSafe(), or the folder itself exists and fails deskStateDirIsSafe().
+ * A missing folder is not untrusted; it only means nothing was saved yet.
+ */
+export function deskStateFallbackUntrusted(): boolean {
+  if (!deskStateParentIsSafe()) return true;
+  try {
+    lstatSync(deskStateDir());
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== "ENOENT";
+  }
+  return !deskStateDirIsSafe();
+}
+
+/** True for a real directory (not a symlink) owned by this process with no group or other access. */
+function privateDirOk(path: string): boolean {
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch {
+    return false;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  const uid = processUid();
+  if (uid !== undefined && st.uid !== uid) return false;
+  return (st.mode & 0o077) === 0;
+}
+
+/**
+ * Earlier private state folders in the temp dir, read only, never written or created:
+ * the fixed folder used before the per-process folders, then each per-process folder
+ * (a private parent folder named with the state folder name plus a random suffix, holding the
+ * state folder). Only folders that pass the private-folder checks are listed.
+ */
+function earlierStateDirs(): string[] {
+  const root = tmpdir().replace(/\/+$/, "") || "/";
+  const out: string[] = [];
+  const fixed = join(root, DESK_STATE_DIR_NAME);
+  if (privateDirOk(fixed)) out.push(fixed);
+  let names: string[] = [];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return out;
+  }
+  for (const name of names.sort()) {
+    if (!name.startsWith(`${DESK_STATE_DIR_NAME}-`) || name.length <= DESK_STATE_DIR_NAME.length + 1) continue;
+    const parent = join(root, name);
+    if (!privateDirOk(parent)) continue;
+    const inner = join(parent, DESK_STATE_DIR_NAME);
+    if (privateDirOk(inner)) out.push(inner);
+  }
+  return out;
+}
+
+/** Read one file in an earlier state folder from a no-follow handle, only if it is a regular file owned by this process. */
+function readEarlierFile(path: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, READ_FLAGS, 0o600);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return null;
+    const uid = processUid();
+    if (uid !== undefined && st.uid !== uid) return null;
+    if ((st.mode & 0o022) !== 0) return null;
+    return readFileSync(fd, "utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Bodies of one desk file saved in the earlier temp-dir state folders, for carrying saved state
+ * over to the fixed fallback folder. Empty in tests that use the test redirect, and whenever the
+ * current fallback folder exists but fails its safety checks (an unsafe folder is never bypassed).
+ * A safe current folder does not hide the earlier copies: callers ask only after the current
+ * folder gave no usable copy of this file, so another store creating the folder first changes nothing.
+ */
+export function readEarlierDeskState(name: string): string[] {
+  if (testDataDir()) return [];
+  const file = storeFileName(name);
+  try {
+    lstatSync(deskStateDir());
+    // The current folder exists: an unsafe one (symlink, wrong owner, loose mode) is never bypassed.
+    if (!deskStateDirIsSafe()) return [];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return [];
+  }
+  if (!deskStateParentIsSafe()) return [];
+  const out: string[] = [];
+  for (const dir of earlierStateDirs()) {
+    const body = readEarlierFile(join(dir, file));
+    if (body !== null) out.push(body);
+  }
+  return out;
 }
