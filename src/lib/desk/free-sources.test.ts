@@ -469,3 +469,34 @@ test("CoinMarketCap rows with no source time are refused", () => {
   assert.deepEqual(q.map((x) => x.symbol), ["OUTER"], "only the row with a parseable source time survives");
   assert.equal(q[0]!.lastUpdated, "2026-11-20T21:00:00.000Z", "falls back to the outer last_updated");
 });
+
+test("P4: vetCapital strips stale session-flow annotation from ETF bar note while preserving holdings text", () => {
+  const NOW = Date.parse("2026-11-20T12:00:00Z");
+  const makeTape = (etfFlow: number | null, etfFlowAsOf: string | null): CapitalTape => ({
+    asOf: "2026-11-20",
+    source: "s",
+    bars: [
+      { id: "etf", name: "ETF", usd: 1e11, note: "12 ETF/ETP, 1,100,000 BTC · IBIT 500k · US last session net +$500M" },
+      { id: "dat", name: "DAT", usd: 3e10, note: "5 public treasuries · Strategy" },
+    ],
+    dats: [],
+    etfs: [],
+    etfFlow,
+    etfFlowAsOf,
+  });
+
+  const stale = vetCapital(makeTape(5e8, "2026-11-01"), NOW);
+  assert.equal(stale.etfFlow, null);
+  assert.equal(stale.etfFlowAsOf, null);
+  assert.equal(stale.bars[0]!.note, "12 ETF/ETP, 1,100,000 BTC · IBIT 500k");
+  assert.ok(!stale.bars[0]!.note.includes("last session net"));
+  assert.equal(stale.bars[1]!.note, "5 public treasuries · Strategy");
+
+  const undated = vetCapital(makeTape(5e8, null), NOW);
+  assert.equal(undated.etfFlow, null);
+  assert.equal(undated.bars[0]!.note, "12 ETF/ETP, 1,100,000 BTC · IBIT 500k");
+
+  const freshInput = makeTape(5e8, "2026-11-19");
+  const fresh = vetCapital(freshInput, NOW);
+  assert.equal(fresh, freshInput, "fresh flow keeps the exact tape object and note");
+});

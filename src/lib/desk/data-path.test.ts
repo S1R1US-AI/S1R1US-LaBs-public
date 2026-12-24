@@ -13,6 +13,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -696,30 +697,197 @@ describe("private fallback state folder", () => {
     }
   });
 
-  it("D2: an unsaved close on a read-only folder is not overwritten by a readable OPEN file", () => {
+  it("D2: an unsaved close on a read-only durable folder is not overwritten by a readable OPEN file", () => {
     const made = freshCwd("d2-ro-close");
+    const durable = freshCwd("d2-ro-durable");
     try {
       const res = runGate(
         made,
         [
           'const fs = await import("node:fs");',
+          "const dp = await import(" + dataPathUrl() + ");",
           "g.setAgentComm(true);",
-          "fs.chmodSync(" + JSON.stringify(join(made, "agent-gate.json")) + ", 0o400);",
-          "fs.chmodSync(" + JSON.stringify(made) + ", 0o500);", "fs.chmodSync(" + JSON.stringify(DESK_STATE_DIR_NAME) + ", 0o777);",
-          'let name = "none";',
-          "try { g.setAgentComm(false); } catch (e) { name = e.name; }",
+          "const durableFile = " + JSON.stringify(join(durable, "agent-gate.json")) + ";",
+          "fs.chmodSync(durableFile, 0o400);",
+          "fs.chmodSync(" + JSON.stringify(durable) + ", 0o500);",
+          "const untrusted = dp.deskStateFallbackUntrusted();",
+          "g.setAgentComm(false);",
+          "const diskStillOpen = JSON.parse(fs.readFileSync(durableFile, 'utf8')).externalAgents;",
           "const after = g.isAgentCommOpen();",
-          "fs.chmodSync(" + JSON.stringify(made) + ", 0o700);", "fs.chmodSync(" + JSON.stringify(DESK_STATE_DIR_NAME) + ", 0o700);",
-          "fs.chmodSync(" + JSON.stringify(join(made, "agent-gate.json")) + ", 0o600);",
-          'process.stdout.write(name + " " + String(after));',
+          "fs.chmodSync(" + JSON.stringify(durable) + ", 0o700);",
+          "fs.chmodSync(durableFile, 0o600);",
+          'process.stdout.write(String(untrusted) + " " + String(diskStillOpen) + " " + String(after));',
         ].join(" "),
-        { [dataDirSetting]: made },
+        { [dataDirSetting]: durable },
       );
       assert.equal(res.status, 0, res.stderr);
-      assert.equal(res.stdout.trim(), "AgentGateSaveError false");
+      assert.equal(res.stdout.trim(), "false true false");
     } finally {
-      chmodSync(made, 0o700);
+      chmodSync(durable, 0o700);
+      rmSync(durable, { recursive: true, force: true });
       rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  it("P3: deskStateParentIsSafe rejects a parent folder owned by another non-root user", () => {
+    const made = freshCwd("p3-parent-owner");
+    try {
+      const res = runGate(
+        made,
+        [
+          "const dp = await import(" + dataPathUrl() + ");",
+          "const ok = dp.deskStateParentIsSafe();",
+          otherOwnerFor("deskStateParentIsSafe"),
+          "const bad = dp.deskStateParentIsSafe();",
+          'process.stdout.write(String(ok) + " " + String(bad));',
+        ].join(" "),
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "true false");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+    }
+  });
+
+  const barUrl = () => JSON.stringify(pathToFileURL(fileURLToPath(new URL("./agent-bar.ts", import.meta.url))).href);
+  const persistUrl = () => JSON.stringify(pathToFileURL(fileURLToPath(new URL("./tape-persist.ts", import.meta.url))).href);
+  const waitlistUrl = () => JSON.stringify(pathToFileURL(fileURLToPath(new URL("./agent-waitlist.ts", import.meta.url))).href);
+  const wagerUrl = () => JSON.stringify(pathToFileURL(fileURLToPath(new URL("./board-wager.ts", import.meta.url))).href);
+
+  it("P1: carries over agent-bars.json from an earlier temp folder and saves it to the current folder", () => {
+    const made = freshCwd("p1-bars");
+    const tmp = freshCwd("p1-bars-tmp");
+    try {
+      const d = join(tmp, DESK_STATE_DIR_NAME);
+      mkdirSync(d, { mode: 0o700 });
+      const body = JSON.stringify({
+        rows: [{ id: "b1", at: "2026-12-20T00:00:00.000Z", name: "rogue-owl", handle: "@rogue", kind: "bot", ip: "198.51.100.7", reason: "abuse", forever: true }],
+        strikes: { "198.51.100.7": 3 },
+      });
+      writeFileSync(join(d, "agent-bars.json"), body, { mode: 0o600 });
+      const first = runGateIn(made, tmp, "const b = await import(" + barUrl() + "); process.stdout.write(String(b.isBarredName('rogue-owl')));");
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), "true");
+      rmSync(d, { recursive: true, force: true });
+      const second = runGateIn(made, tmp, "const b = await import(" + barUrl() + "); process.stdout.write(String(b.isBarredName('rogue-owl')));");
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), "true");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("P1: carries over desk-pull-pause.json and desk-tape-freeze from an earlier temp folder", () => {
+    for (const kind of ["pause-json", "freeze-flag"] as const) {
+      const made = freshCwd("p1-" + kind);
+      const tmp = freshCwd("p1-" + kind + "-tmp");
+      try {
+        const d = join(tmp, DESK_STATE_DIR_NAME);
+        mkdirSync(d, { mode: 0o700 });
+        if (kind === "pause-json") {
+          writeFileSync(join(d, "desk-pull-pause.json"), JSON.stringify({ paused: true, pausedAt: "2026-12-20T00:00:00.000Z", resumedAt: null }), { mode: 0o600 });
+        } else {
+          writeFileSync(join(d, "desk-tape-freeze"), "1", { mode: 0o600 });
+        }
+        const first = runGateIn(made, tmp, "const p = await import(" + persistUrl() + "); process.stdout.write(String(p.pullPauseState().paused) + ' ' + String(p.isTapeFrozen()));");
+        assert.equal(first.status, 0, first.stderr);
+        assert.equal(first.stdout.trim(), "true true");
+        rmSync(d, { recursive: true, force: true });
+        const second = runGateIn(made, tmp, "const p = await import(" + persistUrl() + "); process.stdout.write(String(p.pullPauseState().paused));");
+        assert.equal(second.status, 0, second.stderr);
+        assert.equal(second.stdout.trim(), "true");
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("P2: orders earlier state copies newest-first so newer per-process state wins over an older fixed copy", () => {
+    const made = freshCwd("p2-order");
+    const tmp = freshCwd("p2-order-tmp");
+    try {
+      const fixedDir = join(tmp, DESK_STATE_DIR_NAME);
+      mkdirSync(fixedDir, { mode: 0o700 });
+      const oldFile = join(fixedDir, "agent-waitlist.json");
+      writeFileSync(oldFile, JSON.stringify({ rows: [{ name: "OldFixedBot", kind: "bot", handle: null, at: "2026-12-01T00:00:00.000Z", invitedAt: null, inviteId: null, mandate: true, ossSupport: false, goLiveNotice: true }] }), { mode: 0o600 });
+      const older = new Date(Date.now() - 600_000);
+      utimesSync(oldFile, older, older);
+
+      const parent = mkdtempSync(join(tmp, DESK_STATE_DIR_NAME + "-"));
+      chmodSync(parent, 0o700);
+      const inner = join(parent, DESK_STATE_DIR_NAME);
+      mkdirSync(inner, { mode: 0o700 });
+      const newFile = join(inner, "agent-waitlist.json");
+      writeFileSync(newFile, JSON.stringify({ rows: [{ name: "NewerProcBot", kind: "bot", handle: null, at: "2026-12-20T00:00:00.000Z", invitedAt: null, inviteId: null, mandate: true, ossSupport: false, goLiveNotice: true }] }), { mode: 0o600 });
+      const newer = new Date(Date.now() - 10_000);
+      utimesSync(newFile, newer, newer);
+
+      const res = runGateIn(
+        made,
+        tmp,
+        [
+          "const dp = await import(" + dataPathUrl() + ");",
+          "const wl = await import(" + waitlistUrl() + ");",
+          "const raw = dp.readEarlierDeskState('agent-waitlist.json');",
+          "const names = wl.waitlistAdmin().rows.map((r) => r.name);",
+          "process.stdout.write(JSON.stringify({ firstIsNewer: raw[0].includes('NewerProcBot'), hasNewer: names.includes('NewerProcBot'), hasOld: names.includes('OldFixedBot') }));",
+        ].join(" "),
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.deepEqual(JSON.parse(res.stdout.trim()), { firstIsNewer: true, hasNewer: true, hasOld: false });
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("T2: carries over agent-waitlist.json from an earlier temp folder and saves it to the current folder", () => {
+    const made = freshCwd("t2-waitlist");
+    const tmp = freshCwd("t2-waitlist-tmp");
+    try {
+      const d = join(tmp, DESK_STATE_DIR_NAME);
+      mkdirSync(d, { mode: 0o700 });
+      writeFileSync(
+        join(d, "agent-waitlist.json"),
+        JSON.stringify({ rows: [{ name: "MigratedOwl", kind: "bot", handle: "@migrated", at: "2026-12-20T00:00:00.000Z", invitedAt: null, inviteId: null, mandate: true, ossSupport: true, goLiveNotice: true }] }),
+        { mode: 0o600 },
+      );
+      const first = runGateIn(made, tmp, "const wl = await import(" + waitlistUrl() + "); process.stdout.write(String(wl.waitlistAdmin().rows.some((r) => r.name === 'MigratedOwl')));");
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), "true");
+      rmSync(d, { recursive: true, force: true });
+      const second = runGateIn(made, tmp, "const wl = await import(" + waitlistUrl() + "); process.stdout.write(String(wl.waitlistAdmin().rows.some((r) => r.name === 'MigratedOwl')));");
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), "true");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("T2: carries over board-wager.json from an earlier temp folder and saves it to the current folder", () => {
+    const made = freshCwd("t2-wager");
+    const tmp = freshCwd("t2-wager-tmp");
+    try {
+      const d = join(tmp, DESK_STATE_DIR_NAME);
+      mkdirSync(d, { mode: 0o700 });
+      writeFileSync(
+        join(d, "board-wager.json"),
+        JSON.stringify({ live: false, pausedAt: "2026-12-20T00:00:00.000Z", bets: [], rounds: [], sleeves: { "migrated-bot": { cashUsd: 7777 } } }),
+        { mode: 0o600 },
+      );
+      const first = runGateIn(made, tmp, "const bw = await import(" + wagerUrl() + "); process.stdout.write(String(bw.wagerSleeve('migrated-bot').cashUsd) + ' ' + String(bw.wagerAdmin().live));");
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), "7777 false");
+      rmSync(d, { recursive: true, force: true });
+      const second = runGateIn(made, tmp, "const bw = await import(" + wagerUrl() + "); process.stdout.write(String(bw.wagerSleeve('migrated-bot').cashUsd) + ' ' + String(bw.wagerAdmin().live));");
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), "7777 false");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 

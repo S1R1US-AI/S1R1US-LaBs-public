@@ -14,7 +14,7 @@
  */
 import { existsSync, lstatSync, unlinkSync } from "node:fs";
 import type { DeskSnapshot } from "./types";
-import { deskFileReadable, deskStorePaths, readDeskFile, writeDeskFile } from "./data-path.ts";
+import { deskFileReadable, deskStorePaths, readDeskFile, readEarlierDeskState, writeDeskFile } from "./data-path.ts";
 
 const LAST_PATHS = deskStorePaths("desk-last-good.json");
 const FREEZE_PATHS = deskStorePaths("desk-tape-freeze");
@@ -64,6 +64,27 @@ function readPauseDisk(): PullPauseState | null {
     } catch {
       /* missing */
     }
+  }
+  for (const text of readEarlierDeskState("desk-pull-pause.json")) {
+    try {
+      const raw = JSON.parse(text) as PullPauseState;
+      if (typeof raw?.paused === "boolean") {
+        const migrated: PullPauseState = {
+          paused: raw.paused,
+          pausedAt: raw.pausedAt ?? null,
+          resumedAt: raw.resumedAt ?? null,
+        };
+        writePauseDisk(migrated);
+        return migrated;
+      }
+    } catch {
+      /* corrupt earlier copy */
+    }
+  }
+  if (readEarlierDeskState("desk-tape-freeze").length > 0) {
+    const migrated: PullPauseState = { paused: true, pausedAt: null, resumedAt: null };
+    writePauseDisk(migrated);
+    return migrated;
   }
   return null;
 }

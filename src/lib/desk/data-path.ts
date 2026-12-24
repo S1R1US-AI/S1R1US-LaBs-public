@@ -117,6 +117,8 @@ export function deskStateParentIsSafe(): boolean {
     return false;
   }
   if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  const uid = processUid();
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) return false;
   return (st.mode & 0o022) === 0;
 }
 
@@ -362,7 +364,7 @@ function earlierStateDirs(): string[] {
 }
 
 /** Read one file in an earlier state folder from a no-follow handle, only if it is a regular file owned by this process. */
-function readEarlierFile(path: string): string | null {
+function readEarlierFile(path: string): { body: string; mtimeMs: number; path: string } | null {
   let fd: number | undefined;
   try {
     fd = openSync(path, READ_FLAGS, 0o600);
@@ -371,7 +373,7 @@ function readEarlierFile(path: string): string | null {
     const uid = processUid();
     if (uid !== undefined && st.uid !== uid) return null;
     if ((st.mode & 0o022) !== 0) return null;
-    return readFileSync(fd, "utf8");
+    return { body: readFileSync(fd, "utf8"), mtimeMs: st.mtimeMs, path };
   } catch {
     return null;
   } finally {
@@ -380,9 +382,10 @@ function readEarlierFile(path: string): string | null {
 }
 
 /**
- * Bodies of one desk file saved in the earlier temp-dir state folders, for carrying saved state
- * over to the fixed fallback folder. Empty in tests that use the test redirect, and whenever the
- * current fallback folder exists but fails its safety checks (an unsafe folder is never bypassed).
+ * Bodies of one desk file saved in the earlier temp-dir state folders, ordered newest-first by
+ * file mtime (with deterministic lexical path tie-break), for carrying saved state over to the
+ * fixed fallback folder. Empty in tests that use the test redirect, and whenever the current
+ * fallback folder exists but fails its safety checks (an unsafe folder is never bypassed).
  * A safe current folder does not hide the earlier copies: callers ask only after the current
  * folder gave no usable copy of this file, so another store creating the folder first changes nothing.
  */
@@ -397,10 +400,11 @@ export function readEarlierDeskState(name: string): string[] {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return [];
   }
   if (!deskStateParentIsSafe()) return [];
-  const out: string[] = [];
+  const entries: { body: string; mtimeMs: number; path: string }[] = [];
   for (const dir of earlierStateDirs()) {
-    const body = readEarlierFile(join(dir, file));
-    if (body !== null) out.push(body);
+    const entry = readEarlierFile(join(dir, file));
+    if (entry !== null) entries.push(entry);
   }
-  return out;
+  entries.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : b.path.localeCompare(a.path)));
+  return entries.map((e) => e.body);
 }

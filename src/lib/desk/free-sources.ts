@@ -374,11 +374,33 @@ export function usableEtfFlow(c: CapitalTape | null | undefined, now = Date.now(
   return isStale(etfFlowDate(c), now, MAX_AGE_MS.etfFlow) ? null : f;
 }
 
-/** The same tape with an unusable ETF flow (and its date) set to null. Returns the same object when nothing changes. */
+const ETF_FLOW_NOTE_RE = /\b(?:US\s+)?last\s+session\s+net\b[^·]*/gi;
+
+function stripEtfFlowNote(note: string): string {
+  if (!ETF_FLOW_NOTE_RE.test(note)) return note;
+  ETF_FLOW_NOTE_RE.lastIndex = 0;
+  return note
+    .split("·")
+    .map((p) => p.replace(ETF_FLOW_NOTE_RE, "").trim())
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/**
+ * The same tape with an unusable ETF flow (and its date) set to null, and any stale session-flow
+ * annotation stripped from the ETF bar note while preserving holdings text. Returns the same object
+ * when nothing changes.
+ */
 export function vetCapital(c: CapitalTape, now = Date.now()): CapitalTape {
   const flow = usableEtfFlow(c, now);
   const date = flow == null ? null : etfFlowDate(c);
-  return c.etfFlow === flow && c.etfFlowAsOf === date ? c : { ...c, etfFlow: flow, etfFlowAsOf: date };
+  let bars = c.bars;
+  if (flow == null && c.bars.some((b) => b.id === "etf" && stripEtfFlowNote(b.note) !== b.note)) {
+    bars = c.bars.map((b) => (b.id === "etf" ? { ...b, note: stripEtfFlowNote(b.note) } : b));
+  }
+  return c.etfFlow === flow && c.etfFlowAsOf === date && bars === c.bars
+    ? c
+    : { ...c, bars, etfFlow: flow, etfFlowAsOf: date };
 }
 
 /**
