@@ -3,7 +3,17 @@
 import { stampInvites } from "./agent-waitlist";
 import { stampGoLiveNotice } from "./go-live-notices";
 import {
+  clearGateClosePending,
+  deskDataDir,
+  deskDataFile,
   deskStateFallbackUntrusted,
+  durableGateClosePendingState,
+  gateClosePendingState,
+  probeDurableDeskDir,
+  writeGateClosePending,
+  overwriteDurableDeskFile,
+  readDurableDeskFile,
+  deskStateFile,
   deskStorePaths,
   readDeskFile,
   readEarlierDeskState,
@@ -127,16 +137,163 @@ function carryForward(s: AgentGateState) {
   }
 }
 
+const CLOSED_FAILSAFE: AgentGateState = { ...OPEN, externalAgents: false };
+
+/**
+ * The gate saved in the configured durable data folder:
+ * - "absent": no durable folder is set, or its folder or gate file does not exist;
+ * - "closed": a durable folder is set but its copy cannot be trusted or read (unsafe folder, unsafe
+ *   folder on the way to it, unsafe or non-regular gate file, or corrupt content), so fail closed;
+ * - otherwise the saved gate.
+ * Only a durable copy that no other user could have written or swapped is used. Never reads the
+ * private fallback or earlier temp copies.
+ */
+function readDurable(): AgentGateState | "absent" | "closed" {
+  if (typeof window !== "undefined") return "absent";
+  if (!deskDataDir()) return "absent";
+  const durable = deskDataFile("agent-gate.json");
+  if (!durable || !PATHS.includes(durable)) return "absent";
+  const read = readDurableDeskFile("agent-gate.json");
+  if (read.status === "absent") return "absent";
+  if (read.status === "untrusted") return "closed";
+  return parseGate(read.body) ?? "closed";
+}
+
+// Startup write check, run once per process when a durable folder is set. When the durable folder
+// cannot be written, the gate stays closed until an admin opens it and that open is saved.
+let startupChecked = false;
+let startupWriteFailed = false;
+
+function startupStorageFailed(): boolean {
+  if (typeof window !== "undefined" || !deskDataDir()) return false;
+  if (!startupChecked) {
+    startupChecked = true;
+    startupWriteFailed = !probeDurableDeskDir();
+  }
+  return startupWriteFailed;
+}
+
+// Set while a close has not reached the durable copy. The pending-close marker in the private
+// fallback folder carries the same fact across a restart when that folder can be written and trusted.
+let closePending = false;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryDelayMs = 1_000;
+const RETRY_MAX_MS = 60_000;
+// Bumped by every saved admin change, so a retry scheduled for an older close does nothing.
+let saveGeneration = 0;
+
+function durableInUse(): boolean {
+  if (typeof window !== "undefined" || !deskDataDir()) return false;
+  const durable = deskDataFile("agent-gate.json");
+  return Boolean(durable && PATHS.includes(durable));
+}
+
+function cancelRetry() {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+function scheduleRetry() {
+  if (retryTimer || !closePending) return;
+  const generation = saveGeneration;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (!closePending || generation !== saveGeneration) return;
+    retryClose();
+  }, retryDelayMs);
+  // The retry never keeps the process alive by itself.
+  retryTimer.unref?.();
+  retryDelayMs = Math.min(retryDelayMs * 2, RETRY_MAX_MS);
+}
+
+/** Writes the pending close to the durable copy again. Only a closed state is ever written here. */
+function retryClose() {
+  if (!closePending || !durableInUse()) return;
+  const closed: AgentGateState = { ...(closedOverride ?? CLOSED_FAILSAFE), externalAgents: false };
+  const body = JSON.stringify(closed);
+  const durable = deskDataFile("agent-gate.json")!;
+  let ok = false;
+  try {
+    writeDeskFile(durable, body);
+    ok = true;
+  } catch {
+    try {
+      overwriteDurableDeskFile("agent-gate.json", body);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    scheduleRetry();
+    return;
+  }
+  // Keep the private copy closed too, then drop the marker.
+  try {
+    writeDeskFile(deskStateFileSafe(), body);
+  } catch {
+    /* the durable copy decides */
+  }
+  closePending = false;
+  retryDelayMs = 1_000;
+  clearGateClosePending();
+}
+
+function deskStateFileSafe(): string {
+  return deskStateFile("agent-gate.json");
+}
+
 // Sticky process-local closed override when a close could not be persisted (e.g. read-only disk):
 // prevents a still-readable OPEN file on disk from reopening the gate in this process.
 let closedOverride: AgentGateState | null = null;
 
 function load(): AgentGateState {
   if (closedOverride) return closedOverride;
-  // Fail closed whenever the private fallback folder is untrusted, even if mem cached OPEN earlier.
-  if (typeof window === "undefined" && deskStateFallbackUntrusted()) {
-    mem = { ...OPEN, externalAgents: false };
-    return mem;
+  if (typeof window === "undefined" && durableInUse()) {
+    if (startupStorageFailed()) {
+      mem = { ...CLOSED_FAILSAFE };
+      return mem;
+    }
+    if (closePending) {
+      mem = { ...CLOSED_FAILSAFE };
+      return mem;
+    }
+    // A close recorded as not yet saved to the durable copy keeps the gate closed, whether the
+    // pending-close marker is in the private fallback folder or in the durable folder. A marker
+    // that exists but is not a trusted regular file also keeps the gate closed. A private folder
+    // that cannot be checked at all ("unknown") is not a marker: a valid durable OPEN copy still
+    // decides there. A saved admin open clears the markers.
+    const markers = [gateClosePendingState(), durableGateClosePendingState()];
+    if (markers.includes("pending") || markers.includes("bad")) {
+      mem = { ...CLOSED_FAILSAFE };
+      return mem;
+    }
+  }
+  // When the private fallback folder is untrusted, only a readable, valid durable copy decides.
+  // Otherwise fail closed: never fall back to private/temp state, earlier temp copies, cached
+  // memory, or the default OPEN.
+  if (typeof window === "undefined") {
+    const durable = readDurable();
+    if (durable === "closed") {
+      mem = { ...CLOSED_FAILSAFE };
+      return mem;
+    }
+    // When the private fallback folder is untrusted, only a readable, valid, trusted durable copy
+    // decides. Otherwise fail closed: never fall back to private/temp state, earlier temp copies,
+    // cached memory, or the default OPEN.
+    if (deskStateFallbackUntrusted()) {
+      if (durable !== "absent") {
+        mem = durable;
+        return mem;
+      }
+      mem = { ...CLOSED_FAILSAFE };
+      return mem;
+    }
+    // Use the durable copy that was just checked, so the checked content is the content used.
+    if (durable !== "absent") {
+      mem = durable;
+      return mem;
+    }
   }
   const disk = readDisk();
   if (disk) {
@@ -156,6 +313,15 @@ export class AgentGateSaveError extends Error {
   }
 }
 
+function markClosePending() {
+  closePending = true;
+  // Recorded in the private folder, or else in the durable folder. When neither folder accepts any
+  // write, nothing can be recorded, and a restart can reopen the gate from a durable copy that
+  // still says OPEN; the caller is still told that the close was not saved (AgentGateSaveError).
+  writeGateClosePending();
+  scheduleRetry();
+}
+
 function save(s: AgentGateState) {
   // Closing takes effect in this process even if the write fails. Opening is kept in memory only
   // after a copy was written, so a failed open never opens the gate.
@@ -172,11 +338,26 @@ function save(s: AgentGateState) {
   let saved = false;
   let failed = 0;
   let lastError = "";
+  const durable = typeof window === "undefined" && deskDataDir() ? deskDataFile("agent-gate.json") : null;
+  let durableSaved = false;
   for (const p of PATHS) {
     try {
       writeDeskFile(p, body);
       saved = true;
+      if (p === durable) durableSaved = true;
     } catch (err) {
+      if (p === durable && !s.externalAgents) {
+        // Closing with a read-only durable folder: the rename cannot replace the file, but the file
+        // itself can still be overwritten in place, so the close survives a restart.
+        try {
+          overwriteDurableDeskFile("agent-gate.json", body);
+          saved = true;
+          durableSaved = true;
+          continue;
+        } catch {
+          /* still not saved durably */
+        }
+      }
       failed += 1;
       // Log the error type only, never the path.
       lastError = String((err as NodeJS.ErrnoException)?.code ?? (err as Error)?.name ?? "Error");
@@ -184,11 +365,41 @@ function save(s: AgentGateState) {
   }
   if (!saved) {
     console.error(`[agent-gate] gate change was not saved (${lastError})`);
+    if (!s.externalAgents && durable && PATHS.includes(durable)) markClosePending();
     throw new AgentGateSaveError();
   }
   // When closing, keep the process-local closedOverride if any copy failed to update
   // (so an unupdated earlier copy on disk can never reopen the gate in this process).
   if (s.externalAgents || failed === 0) closedOverride = null;
+  // A close that did not reach the durable copy is not saved: after a restart the durable copy
+  // would still say OPEN. Stay closed in this process and tell the caller.
+  if (!s.externalAgents && durable && PATHS.includes(durable) && !durableSaved) {
+    closedOverride = s;
+    markClosePending();
+    console.error("[agent-gate] gate close was not saved to the durable copy (" + lastError + ")");
+    throw new AgentGateSaveError();
+  }
+  if (!s.externalAgents) {
+    // The close reached the durable copy: nothing is pending any more.
+    closePending = false;
+    cancelRetry();
+    clearGateClosePending();
+  } else if (durable && PATHS.includes(durable) && durableSaved) {
+    // A saved admin open supersedes any pending close and any failed startup write check.
+    saveGeneration += 1;
+    closePending = false;
+    cancelRetry();
+    retryDelayMs = 1_000;
+    const markersCleared = clearGateClosePending();
+    startupWriteFailed = false;
+    if (!markersCleared) {
+      // A pending-close marker is still there, so the gate would read closed after a restart.
+      // Keep it closed now too, and tell the admin the open was not saved.
+      closedOverride = { ...CLOSED_FAILSAFE };
+      mem = closedOverride;
+      throw new AgentGateSaveError();
+    }
+  }
   mem = s;
 }
 
