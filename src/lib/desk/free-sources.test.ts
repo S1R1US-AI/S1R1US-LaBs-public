@@ -13,6 +13,7 @@ import {
   stampOf,
   withStrategyBackup,
   isLedgerBackupRow,
+  strategyLedgerBackupNote,
   yahooFallbackSymbols,
   YAHOO_FALLBACK_MAX,
   mergeCapital,
@@ -499,4 +500,29 @@ test("P4: vetCapital strips stale session-flow annotation from ETF bar note whil
   const freshInput = makeTape(5e8, "2026-11-19");
   const fresh = vetCapital(freshInput, NOW);
   assert.equal(fresh, freshInput, "fresh flow keeps the exact tape object and note");
+});
+
+test("the ledger note and its date show only when the Strategy row on show came from the ledger", () => {
+  const ledger = parseStrategyLedger(LEDGER_HTML)!;
+  const base = { usd: null, sharePct: null, country: "US", held: "x", url: "https://bitbo.io/" };
+  const without = [
+    { ...base, rank: 1, name: "MARA Holdings", btc: 60000 },
+    { ...base, rank: 2, name: "Tesla", btc: 11000 },
+  ];
+  // Case 1: Bitbo has no Strategy row, so the ledger backup row is shown: the note carries the ledger's own date.
+  const backed = withStrategyBackup(without, ledger, NOW);
+  assert.equal(
+    strategyLedgerBackupNote(backed, ledger),
+    ` Strategy Bitcoin Ledger backs up the Strategy row (as of ${ledger.asOf}).`,
+  );
+  // Case 2: Bitbo has its own Strategy row, so no ledger-backed row is shown: no ledger date is given.
+  const bitbo = withStrategyBackup([{ ...base, rank: 1, name: "Strategy", btc: 849000 }, ...without], ledger, NOW);
+  assert.equal(strategyLedgerBackupNote(bitbo, ledger), "", "a Bitbo Strategy row is not given the ledger's date");
+  // A stale ledger adds no backup row, so no note either.
+  const stale = withStrategyBackup(without, { ...ledger, asOf: "2026-09-01" }, NOW);
+  assert.equal(strategyLedgerBackupNote(stale, { ...ledger, asOf: "2026-09-01" }), "");
+  // No ledger, or a ledger with no date: no note and no borrowed date.
+  assert.equal(strategyLedgerBackupNote(backed, null), "");
+  assert.equal(strategyLedgerBackupNote(backed, { asOf: "" }), "");
+  assert.equal(strategyLedgerBackupNote(without, ledger), "");
 });

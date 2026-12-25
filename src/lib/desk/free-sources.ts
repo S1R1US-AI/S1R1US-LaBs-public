@@ -346,6 +346,19 @@ export function withStrategyBackup(holders: BtcHolder[], ledger: StrategyLedger 
   return reRank([...primary, row]);
 }
 
+/**
+ * The ledger note, only when the Strategy row on show is the ledger backup row. A primary Bitbo
+ * Strategy row keeps its own source, so it is never given the ledger's date. The date shown is the
+ * ledger's own; with no ledger date, no note is shown.
+ */
+export function strategyLedgerBackupNote(
+  rows: readonly BtcHolder[],
+  ledger: { asOf?: string | null } | null | undefined,
+): string {
+  if (!ledger || !ledger.asOf || !rows.some((h) => isLedgerBackupRow(h))) return "";
+  return ` Strategy Bitcoin Ledger backs up the Strategy row (as of ${ledger.asOf}).`;
+}
+
 /** Most Yahoo chart calls made to fill quotes a partial CNBC reply left out. */
 export const YAHOO_FALLBACK_MAX = 8;
 

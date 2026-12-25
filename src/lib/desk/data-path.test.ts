@@ -6,6 +6,7 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -1175,10 +1176,64 @@ describe("private fallback state folder", () => {
     assert.ok(trunc > 0 && write > 0 && trunc < write, "truncate to 0 comes before the write");
   });
 
+  it("a durable gate file swapped by path after the in-place close opened it is never written to or emptied", () => {
+    const made = freshCwd("swap-cwd");
+    const durable = freshCwd("swap-data");
+    const target = join(durable, "agent-gate.json");
+    const kept = join(durable, "opened-copy.json");
+    const planted = join(durable, "planted.json");
+    // After the no-follow open of the gate file returns, replace the path with another file, before
+    // the write handle is taken. Only the file that was opened and checked may be changed.
+    const swapPreload = join(mkdtempSync(join(tmpdir(), "desk-swap-gate-file-")), "preload.mjs");
+    writeFileSync(
+      swapPreload,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const origOpen = fs.openSync;",
+        "let swapped = false;",
+        "fs.openSync = function (q, flags, ...rest) {",
+        "  const fd = origOpen.call(this, q, flags, ...rest);",
+        "  const reads = typeof flags === 'string' ? !/[wa+]/.test(flags) : ((flags ?? 0) & 3) === 0;",
+        "  if (!swapped && reads && typeof q === 'string' && q === process.env.DESK_TEST_SWAP_TARGET) {",
+        "    swapped = true;",
+        "    fs.renameSync(process.env.DESK_TEST_SWAP_WITH, q);",
+        "  }",
+        "  return fd;",
+        "};",
+        "syncBuiltinESMExports();",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    try {
+      writeFileSync(target, OPENED, { mode: 0o600 });
+      linkSync(target, kept);
+      writeFileSync(planted, OPENED, { mode: 0o600 });
+      const closedBody = JSON.stringify({ externalAgents: false, closedAt: "2026-12-24T00:00:00.000Z", openedAt: null, inviteBatchAt: null, inviteCount: 0 });
+      const script = "const dp = await import(" + dataPathUrl() + "); let name = 'none'; try { dp.overwriteDurableDeskFile('agent-gate.json', " + JSON.stringify(closedBody) + "); } catch (e) { name = e.name + ': ' + e.message; } process.stdout.write(name);";
+      const env = { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_SWAP_TARGET: target, DESK_TEST_SWAP_WITH: planted };
+      const res = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", swapPreload, "--input-type=module", "-e", script],
+        { encoding: "utf8", timeout: 60_000, cwd: made, env },
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(existsSync(planted), false, "the swap happened");
+      assert.equal(readFileSync(target, "utf8"), OPENED, "the file swapped in by path is untouched");
+      assert.equal(JSON.parse(readFileSync(kept, "utf8")).externalAgents, false, "the file that was opened and checked got the closed content");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
   // Write failures that always run, without user namespaces: a preload makes every write fail with
   // the chosen error code.
   const failWritesPreload = (() => {
-    const p = join(tmpdir(), "desk-fail-writes-" + process.pid + ".mjs");
+    // A private folder made by mkdtemp, and an exclusive create, so no other user can plant or
+    // replace the preload file.
+    const p = join(mkdtempSync(join(tmpdir(), "desk-fail-writes-")), "preload.mjs");
     writeFileSync(
       p,
       [
@@ -1201,6 +1256,7 @@ describe("private fallback state folder", () => {
         "}",
         "",
       ].join("\n"),
+      { flag: "wx", mode: 0o600 },
     );
     return p;
   })();
@@ -1355,7 +1411,9 @@ describe("private fallback state folder", () => {
         { [dataDirSetting]: durable },
       );
       assert.equal(res.status, 0, res.stderr);
-      assert.equal(res.stdout.trim(), "false none false false true", "closed until a saved admin open");
+      // The open while the durable folder is read-only is now reported as not saved, because the
+      // private copy alone no longer counts as a saved open.
+      assert.equal(res.stdout.trim(), "false AgentGateSaveError false false true", "closed until a saved admin open");
     } finally {
       chmodSync(durable, 0o700);
       rmSync(made, { recursive: true, force: true });
@@ -1452,14 +1510,18 @@ describe("private fallback state folder", () => {
   // Durable gate-file writes fail, but the durable folder still accepts new files: a preload makes
   // every write that targets agent-gate.json (its temp file, its rename, or the file itself) fail.
   const failGateFilePreload = (() => {
-    const p = join(tmpdir(), "desk-fail-gate-file-" + process.pid + ".mjs");
+    // A private folder made by mkdtemp, and an exclusive create, so no other user can plant or
+    // replace the preload file.
+    const p = join(mkdtempSync(join(tmpdir(), "desk-fail-gate-file-")), "preload.mjs");
     writeFileSync(
       p,
       [
         'import fs from "node:fs";',
         'import { syncBuiltinESMExports } from "node:module";',
         "if (process.env.DESK_TEST_FAIL_GATE_FILE) {",
-        "  const hit = (x) => typeof x === 'string' && /(^|\\/)\\.?agent-gate\\.json(\\.|$)/.test(x);",
+        "  // A write handle taken through /proc/self/fd names the opened file, so match its target.",
+        "  const target = (x) => { const m = typeof x === 'string' && /^\\/proc\\/self\\/fd\\/(\\d+)$/.exec(x); if (!m) return x; try { return fs.readlinkSync('/proc/self/fd/' + m[1]); } catch { return x; } };",
+        "  const hit = (x) => typeof x === 'string' && /(^|\\/)\\.?agent-gate\\.json(\\.|$)/.test(target(x));",
         "  const fail = () => { const e = new Error('EACCES: gate file write failed'); e.code = 'EACCES'; throw e; };",
         "  const origRename = fs.renameSync;",
         "  fs.renameSync = function (a, b, ...rest) { if (hit(String(b))) fail(); return origRename.call(this, a, b, ...rest); };",
@@ -1473,6 +1535,7 @@ describe("private fallback state folder", () => {
         "}",
         "",
       ].join("\n"),
+      { flag: "wx", mode: 0o600 },
     );
     return p;
   })();
@@ -1637,6 +1700,99 @@ describe("private fallback state folder", () => {
         rmSync(made, { recursive: true, force: true });
         rmSync(durable, { recursive: true, force: true });
       }
+    }
+  });
+
+  // Durable gate-file writes fail, but only in the durable folder: the private copy can still be
+  // written. Used to check an open whose durable write fails while the private copy is saved.
+  const failDurableGatePreload = (() => {
+    const p = join(mkdtempSync(join(tmpdir(), "desk-fail-durable-gate-")), "preload.mjs");
+    writeFileSync(
+      p,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "if (process.env.DESK_TEST_FAIL_GATE_FILE) {",
+        "  const target = (x) => { const m = typeof x === 'string' && /^\\/proc\\/self\\/fd\\/(\\d+)$/.exec(x); if (!m) return x; try { return fs.readlinkSync('/proc/self/fd/' + m[1]); } catch { return x; } };",
+        "  const hit = (x) => typeof x === 'string' && target(x).startsWith(process.env.DESK_TEST_FAIL_DIR + '/') && /(^|\\/)\\.?agent-gate\\.json(\\.|$)/.test(target(x));",
+        "  const fail = () => { const e = new Error('EACCES: gate file write failed'); e.code = 'EACCES'; throw e; };",
+        "  const origRename = fs.renameSync;",
+        "  fs.renameSync = function (a, b, ...rest) { if (hit(String(b))) fail(); return origRename.call(this, a, b, ...rest); };",
+        "  const origOpen = fs.openSync;",
+        "  fs.openSync = function (q, flags, ...rest) {",
+        "    const writes = typeof flags === 'string' ? /[wa+]/.test(flags) : ((flags ?? 0) & 3) !== 0;",
+        "    if (writes && hit(String(q))) fail();",
+        "    return origOpen.call(this, q, flags, ...rest);",
+        "  };",
+        "  syncBuiltinESMExports();",
+        "}",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    return p;
+  })();
+
+  function runDurableGateFailing(cwd: string, body: string, durable: string, fail: boolean) {
+    const script = "const g = await import(" + gateUrl() + "); const fs = await import('node:fs'); " + body;
+    const env: NodeJS.ProcessEnv = { ...childEnv(), [dataDirSetting]: durable };
+    if (fail) {
+      env.DESK_TEST_FAIL_GATE_FILE = "1";
+      env.DESK_TEST_FAIL_DIR = durable;
+    }
+    return spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", failDurableGatePreload, "--input-type=module", "-e", script],
+      { encoding: "utf8", timeout: 60_000, cwd, env },
+    );
+  }
+
+  const openAttempt = (priv: string, durable: string) =>
+    [
+      "const rd = (p) => { try { return String(JSON.parse(fs.readFileSync(p, 'utf8')).externalAgents); } catch { return 'missing'; } };",
+      'let name = "none"; let ret = ""; try { ret = String(g.setAgentComm(true).externalAgents); } catch (e) { name = e.name; }',
+      "let notices = 0; try { notices = (fs.readFileSync(" + JSON.stringify(join(priv, "go-live-notices.json")) + ", 'utf8').match(/External AI communication OPEN/g) || []).length; } catch {}",
+      'process.stdout.write([name, ret, String(g.isAgentCommOpen()), "durable=" + rd(' + JSON.stringify(join(durable, "agent-gate.json")) + '), "private=" + rd(' + JSON.stringify(join(priv, "agent-gate.json")) + '), "openNotices=" + notices].join(" "));',
+    ].join(" ");
+
+  it("an open whose durable write fails while the private copy is saved is reported not saved, posts no OPEN notice, and stays closed after a restart", () => {
+    const made = freshCwd("open-unsaved");
+    const durable = freshCwd("open-unsaved-data");
+    const priv = join(made, DESK_STATE_DIR_NAME);
+    try {
+      assert.equal(runDurableGateFailing(made, "g.setAgentComm(false); process.stdout.write(String(g.isAgentCommOpen()));", durable, false).stdout.trim(), "false");
+      const opened = runDurableGateFailing(made, openAttempt(priv, durable), durable, true);
+      assert.equal(opened.status, 0, opened.stderr);
+      assert.equal(opened.stdout.trim(), "AgentGateSaveError  false durable=false private=false openNotices=0", "the open is not saved, nothing is announced, and the private copy stays closed");
+      const restart = runDurableGateFailing(made, "process.stdout.write(String(g.isAgentCommOpen()));", durable, false);
+      assert.equal(restart.stdout.trim(), "false", "closed after a restart");
+      // Once the durable copy can be written, an admin open works and is announced.
+      const ok = runDurableGateFailing(made, openAttempt(priv, durable), durable, false);
+      assert.equal(ok.stdout.trim(), "none true true durable=true private=true openNotices=1", ok.stderr);
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a close still works as before when the durable gate file cannot be written but the private copy can", () => {
+    const made = freshCwd("close-durable-fails");
+    const durable = freshCwd("close-durable-fails-data");
+    try {
+      assert.equal(runDurableGateFailing(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", durable, false).stdout.trim(), "true");
+      const closed = runDurableGateFailing(
+        made,
+        'let name = "none"; try { g.setAgentComm(false); } catch (e) { name = e.name; } process.stdout.write(name + " " + String(g.isAgentCommOpen()) + " " + String(fs.existsSync(' + JSON.stringify(pendingMarker(made)) + ')));',
+        durable,
+        true,
+      );
+      assert.equal(closed.status, 0, closed.stderr);
+      assert.equal(closed.stdout.trim(), "AgentGateSaveError false true", "the unsaved close is reported, stays closed, and is recorded by the pending marker");
+      const restart = runDurableGateFailing(made, "process.stdout.write(String(g.isAgentCommOpen()));", durable, false);
+      assert.equal(restart.stdout.trim(), "false", "closed after a restart");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
     }
   });
 

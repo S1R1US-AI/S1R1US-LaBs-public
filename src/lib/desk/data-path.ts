@@ -487,17 +487,18 @@ export function readDurableDeskFile(name: string): DurableRead {
   const dir = deskDataDir();
   if (!dir) return { status: "absent" };
   const path = deskDataFile(name)!;
-  let dst;
-  try {
-    dst = lstatSync(dir);
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? { status: "absent" } : { status: "untrusted" };
-  }
-  if (dst.isSymbolicLink() || !dst.isDirectory()) return { status: "untrusted" };
+  // Open the folder once, no-follow and only if it is a directory, and check it through that
+  // handle. There is no separate check of the path before the open, so nothing can change between
+  // a check and the open. A missing folder is "absent"; a symlink (ENOTDIR with no-follow and
+  // O_DIRECTORY), a non-directory, or any other failure is "untrusted".
   let dfd: number | undefined;
   let fd: number | undefined;
   try {
-    dfd = openSync(dir, DIR_READ_FLAGS, 0o600);
+    try {
+      dfd = openSync(dir, DIR_READ_FLAGS, 0o600);
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? { status: "absent" } : { status: "untrusted" };
+    }
     const d1 = fstatSync(dfd);
     if (!d1.isDirectory() || !ownedByUsOrRoot(d1) || (d1.mode & 0o022) !== 0) return { status: "untrusted" };
     if (!ancestorsSafe(dir)) return { status: "untrusted" };
@@ -534,22 +535,31 @@ export function readDurableDeskFile(name: string): DurableRead {
  */
 export function overwriteDurableDeskFile(name: string, body: string): void {
   const path = requireDataFile(deskDataFile(name));
-  let fd = openSync(path, READ_FLAGS, 0o600);
-  let mode: number;
+  // Open the file once, no-follow, check it and make it writable through that handle, then get a
+  // writable handle to the same opened file through /proc/self/fd. The path is never opened a
+  // second time, so a swap of the path after the check cannot redirect the write.
+  const rfd = openSync(path, READ_FLAGS, 0o600);
+  let fd: number;
+  let checked: { dev: number; ino: number; uid: number };
   try {
-    const st = fstatSync(fd);
+    const st = fstatSync(rfd);
+    checked = { dev: st.dev, ino: st.ino, uid: st.uid };
     if (!st.isFile()) throw new Error("desk file is not a regular file");
     const uid = processUid();
     if (uid !== undefined && st.uid !== uid) throw new Error("durable desk file has the wrong owner");
-    mode = st.mode & 0o777;
-    if ((mode & 0o200) === 0) fchmodSync(fd, mode | 0o200);
+    const mode = st.mode & 0o777;
+    if ((mode & 0o200) === 0) fchmodSync(rfd, mode | 0o200);
+    fd = openSync("/proc/self/fd/" + rfd, fsConstants.O_WRONLY | (fsConstants.O_NONBLOCK ?? 0), 0o600);
   } finally {
-    closeSync(fd);
+    closeSync(rfd);
   }
-  fd = openSync(path, fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0), 0o600);
   try {
+    // The write handle must be the same file, with the same owner, that was checked.
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error("desk file is not a regular file");
+    if (st.dev !== checked.dev || st.ino !== checked.ino || st.uid !== checked.uid) {
+      throw new Error("durable desk file changed after it was checked");
+    }
     const buf = Buffer.from(body, "utf8");
     // Empty the file first, so a crash at any later point leaves an empty or cut-off file, which
     // reads as corrupt and keeps the gate closed, never the old content.

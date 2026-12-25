@@ -239,6 +239,13 @@ function retryClose() {
   clearGateClosePending();
 }
 
+/** True when a close not yet saved to the durable copy is recorded, in this process or by a marker. */
+function pendingCloseRecorded(): boolean {
+  if (closePending) return true;
+  const markers = [gateClosePendingState(), durableGateClosePendingState()];
+  return markers.includes("pending") || markers.includes("bad");
+}
+
 function deskStateFileSafe(): string {
   return deskStateFile("agent-gate.json");
 }
@@ -362,6 +369,27 @@ function save(s: AgentGateState) {
       // Log the error type only, never the path.
       lastError = String((err as NodeJS.ErrnoException)?.code ?? (err as Error)?.name ?? "Error");
     }
+  }
+  // An open counts only when the durable copy is saved. If the durable write failed but the
+  // private copy was written, the open is not saved: put the private copy back to closed, keep the
+  // gate closed in this process, and report it as not saved. Otherwise the private copy would say
+  // OPEN and could open the gate after a restart, and the caller would announce an open that
+  // load() does not honor.
+  // Only when the durable copy does not already say OPEN: saving OPEN over a durable OPEN that
+  // could not be rewritten (for example an invite batch) leaves an open gate open.
+  const durableBefore = s.externalAgents && durable && PATHS.includes(durable) && !durableSaved ? readDurable() : "absent";
+  const durableAlreadyOpen = typeof durableBefore === "object" && durableBefore.externalAgents;
+  if (s.externalAgents && durable && PATHS.includes(durable) && !durableSaved && (!durableAlreadyOpen || startupStorageFailed() || pendingCloseRecorded())) {
+    const closed: AgentGateState = { ...(closedOverride ?? (mem && !mem.externalAgents ? mem : CLOSED_FAILSAFE)), externalAgents: false };
+    try {
+      writeDeskFile(deskStateFile("agent-gate.json"), JSON.stringify(closed));
+    } catch {
+      /* the durable copy, which still says closed or is unreadable, decides */
+    }
+    closedOverride = closed;
+    mem = closed;
+    console.error("[agent-gate] gate open was not saved to the durable copy (" + lastError + ")");
+    throw new AgentGateSaveError();
   }
   if (!saved) {
     console.error(`[agent-gate] gate change was not saved (${lastError})`);
