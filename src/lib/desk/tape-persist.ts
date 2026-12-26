@@ -142,6 +142,28 @@ export function readLastGood(): LastGood | null {
       /* corrupt or missing */
     }
   }
+  // Nothing usable in the current folders: carry the last-good tape over from the earlier temp-dir
+  // state folders, newest first, through the same trusted reader the pause flag uses. A copy in the
+  // current folder always wins, because it is read above first.
+  for (const text of readEarlierDeskState("desk-last-good.json")) {
+    try {
+      const raw = JSON.parse(text) as LastGood;
+      if (raw?.snap?.btc) {
+        mem = raw;
+        const body = JSON.stringify(raw);
+        for (const p of LAST_PATHS) {
+          try {
+            writeDeskFile(p, body);
+          } catch {
+            /* the earlier copy still decides until a save works */
+          }
+        }
+        return raw;
+      }
+    } catch {
+      /* corrupt earlier copy */
+    }
+  }
   return null;
 }
 

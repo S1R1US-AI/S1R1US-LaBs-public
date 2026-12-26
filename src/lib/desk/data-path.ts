@@ -627,22 +627,29 @@ export type GateClosePendingState = "pending" | "bad" | "none" | "unknown";
  * marker in the durable folder instead, if that folder accepts new files. Returns false when
  * neither folder took the marker.
  */
-export function writeGateClosePending(): boolean {
+export function writeGateClosePending(order: string | null = null): boolean {
+  // The marker also keeps the order token seen when the close failed, so a process that restarts
+  // before the close is saved can tell a later saved admin change from the order it remembers.
+  const body = "pending\n" + JSON.stringify(order) + "\n";
+  let recorded = false;
   try {
-    writeDeskFile(deskStateFile(GATE_CLOSE_PENDING), "pending\n");
-    return true;
+    writeDeskFile(deskStateFile(GATE_CLOSE_PENDING), body);
+    recorded = true;
   } catch {
     /* the private folder did not take it */
   }
+  // Also record it in the durable folder when that folder accepts new files, so other processes and
+  // a fresh process, which cannot see this private folder, stay closed until the close is saved.
   const durable = deskDataFile(GATE_CLOSE_PENDING);
-  if (!durable) return false;
+  if (!durable) return recorded;
   try {
-    writeDeskFile(durable, "pending\n");
+    writeDeskFile(durable, body);
     // Only a marker that reads back as a trusted regular file counts as recorded.
-    return durableGateClosePendingState() === "pending";
+    if (durableGateClosePendingState() === "pending") recorded = true;
   } catch {
-    return false;
+    /* the durable folder did not take it */
   }
+  return recorded;
 }
 
 function removeMarker(path: string): boolean {
@@ -742,4 +749,35 @@ export function durableGateClosePendingState(): GateClosePendingState {
     }
     return "bad";
   }
+}
+
+/**
+ * The order token kept in a pending-close marker: the private marker first, then the durable one.
+ * known is false when no marker holds a readable token (an older marker, or none).
+ */
+export function readGateClosePendingOrder(): { known: boolean; order: string | null } {
+  const parse = (body: string) => {
+    const lines = body.split("\n");
+    if (lines[0] !== "pending" || lines.length < 2 || lines[1] === "") return { known: false, order: null };
+    try {
+      const v = JSON.parse(lines[1]);
+      if (v === null || typeof v === "string") return { known: true, order: v };
+    } catch {
+      /* unreadable token */
+    }
+    return { known: false, order: null };
+  };
+  if (gateClosePendingState() === "pending") {
+    try {
+      const r = parse(readDeskFile(deskStateFile(GATE_CLOSE_PENDING)));
+      if (r.known) return r;
+    } catch {
+      /* fall through to the durable marker */
+    }
+  }
+  if (durableGateClosePendingState() === "pending") {
+    const read = readDurableDeskFile(GATE_CLOSE_PENDING);
+    if (read.status === "ok") return parse(read.body);
+  }
+  return { known: false, order: null };
 }

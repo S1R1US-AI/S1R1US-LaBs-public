@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DESK_STATE_DIR_NAME,
@@ -2118,6 +2118,1395 @@ describe("private fallback state folder", () => {
     } finally {
       rmSync(made, { recursive: true, force: true });
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("a delayed close retry in one process does not overwrite a newer admin open saved by another process", async () => {
+    const made = freshCwd("xproc-retry");
+    const durable = freshCwd("xproc-retry-data");
+    const df = join(durable, "agent-gate.json");
+    const state = () => {
+      try {
+        return String(JSON.parse(readFileSync(df, "utf8")).externalAgents);
+      } catch {
+        return "missing";
+      }
+    };
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      rmSync(df);
+      chmodSync(durable, 0o500);
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + name + '\\n');" +
+        " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 100);";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      await new Promise<void>((done) => {
+        const iv = setInterval(() => {
+          if (out.includes("A ")) {
+            clearInterval(iv);
+            done();
+          }
+        }, 50);
+      });
+      assert.match(out, /A AgentGateSaveError/, "worker A could not save its close");
+      chmodSync(durable, 0o700);
+      const opened = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(opened.stdout.trim(), "none true", opened.stderr);
+      assert.equal(state(), "true");
+      await new Promise((done) => setTimeout(done, 5000));
+      assert.equal(state(), "true", "the older retry in worker A left the newer saved open alone");
+      const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(restart.stdout.trim(), "true", "a fresh process still reads the newer open");
+    } finally {
+      try {
+        writeFileSync(join(made, "stop-a"), "x");
+      } catch {
+        /* gone */
+      }
+      child?.kill();
+      chmodSync(durable, 0o700);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a delayed close retry still leaves the gate closed after a newer open and a later admin close", async () => {
+    const made = freshCwd("xproc-close");
+    const durable = freshCwd("xproc-close-data");
+    const df = join(durable, "agent-gate.json");
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      rmSync(df);
+      chmodSync(durable, 0o500);
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + name + '\\n');" +
+        " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 100);";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      await new Promise<void>((done) => {
+        const iv = setInterval(() => {
+          if (out.includes("A ")) {
+            clearInterval(iv);
+            done();
+          }
+        }, 50);
+      });
+      chmodSync(durable, 0o700);
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      assert.equal(runGate(made, "g.setAgentComm(false); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "false");
+      await new Promise((done) => setTimeout(done, 5000));
+      const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(restart.stdout.trim(), "false", "the later admin close stays closed");
+      assert.equal(JSON.parse(readFileSync(df, "utf8")).externalAgents, false);
+    } finally {
+      try {
+        writeFileSync(join(made, "stop-a"), "x");
+      } catch {
+        /* gone */
+      }
+      child?.kill();
+      chmodSync(durable, 0o700);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a stale write lock left by a crashed process does not block an admin close or a later open", () => {
+    const made = freshCwd("stale-lock");
+    const durable = freshCwd("stale-lock-data");
+    const lock = join(durable, "agent-gate-write-lock");
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      mkdirSync(lock, { mode: 0o700 });
+      writeFileSync(join(lock, "owner"), "999999 1 abcd\n", { mode: 0o600 });
+      const closed = runGate(made, "let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(closed.stdout.trim(), "none false", closed.stderr);
+      assert.equal(JSON.parse(readFileSync(join(durable, "agent-gate.json"), "utf8")).externalAgents, false, "the close was saved past the stale lock");
+      assert.equal(existsSync(lock), false, "the stale lock was removed");
+      mkdirSync(lock, { mode: 0o700 });
+      writeFileSync(join(lock, "owner"), "999999 1 abcd\n", { mode: 0o600 });
+      const opened = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(opened.stdout.trim(), "none true", opened.stderr);
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("an open into a durable folder of mode 0777, 0770 or 0707 is not saved, posts no OPEN notice, and stays closed", () => {
+    for (const mode of [0o777, 0o770, 0o707]) {
+      const made = freshCwd("open-loose-" + mode.toString(8));
+      const durable = freshCwd("open-loose-data-" + mode.toString(8));
+      const priv = join(made, DESK_STATE_DIR_NAME);
+      try {
+        assert.equal(runGate(made, "g.setAgentComm(false); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "false");
+        chmodSync(durable, mode);
+        const opened = runGate(
+          made,
+          [
+            "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; }",
+            "let notices = 0; try { notices = (fs.readFileSync(" + JSON.stringify(join(priv, "go-live-notices.json")) + ", 'utf8').match(/External AI communication OPEN/g) || []).length; } catch {}",
+            "let privOpen = 'missing'; try { privOpen = String(JSON.parse(fs.readFileSync(" + JSON.stringify(join(priv, "agent-gate.json")) + ", 'utf8')).externalAgents); } catch {}",
+            "process.stdout.write(name + ' ' + String(g.isAgentCommOpen()) + ' ' + notices + ' ' + privOpen);",
+          ].join(" "),
+          { [dataDirSetting]: durable },
+        );
+        assert.equal(opened.status, 0, opened.stderr);
+        assert.equal(opened.stdout.trim(), "AgentGateSaveError false 0 false", "mode 0" + mode.toString(8) + ": the untrusted read-back is reported as not saved, and the private copy stays closed");
+        const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+        assert.equal(restart.status, 0, restart.stderr);
+        assert.equal(restart.stdout.trim(), "false", "mode 0" + mode.toString(8) + ": still closed after a restart");
+        chmodSync(durable, 0o700);
+        const trustedAgain = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+        assert.equal(trustedAgain.stdout.trim(), "false", "mode 0" + mode.toString(8) + ": still closed after the folder is made private again");
+      } finally {
+        chmodSync(durable, 0o700);
+        rmSync(made, { recursive: true, force: true });
+        rmSync(durable, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("carries the last-good tape over from an earlier temp folder, and keeps a newer copy in the current folder", () => {
+    const made = freshCwd("last-good-carry");
+    const tmp = freshCwd("last-good-carry-tmp");
+    try {
+      const d = join(tmp, DESK_STATE_DIR_NAME);
+      mkdirSync(d, { mode: 0o700 });
+      writeFileSync(join(d, "desk-pull-pause.json"), JSON.stringify({ paused: true, pausedAt: "2026-12-20T00:00:00.000Z", resumedAt: null }), { mode: 0o600 });
+      writeFileSync(join(d, "desk-last-good.json"), JSON.stringify({ at: 1, snap: { btc: { price: 91234 } } }), { mode: 0o600 });
+      const first = runGateIn(made, tmp, "const p = await import(" + persistUrl() + "); const lg = p.readLastGood(); process.stdout.write(String(p.pullPauseState().paused) + ' ' + String(lg?.snap?.btc?.price ?? null));");
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), "true 91234", "the earlier last-good tape is carried over with the pause flag");
+      const cur = join(made, DESK_STATE_DIR_NAME, "desk-last-good.json");
+      writeFileSync(cur, JSON.stringify({ at: 2, snap: { btc: { price: 55555 } } }), { mode: 0o600 });
+      const second = runGateIn(made, tmp, "const p = await import(" + persistUrl() + "); process.stdout.write(String(p.readLastGood()?.snap?.btc?.price ?? null));");
+      assert.equal(second.stdout.trim(), "55555", "the current folder wins over the earlier copy");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("does not carry over an earlier last-good tape that is a symlink or writable by others", () => {
+    for (const kind of ["symlink", "mode"] as const) {
+      const made = freshCwd("last-good-" + kind);
+      const tmp = freshCwd("last-good-" + kind + "-tmp");
+      try {
+        const d = join(tmp, DESK_STATE_DIR_NAME);
+        mkdirSync(d, { mode: 0o700 });
+        const file = join(d, "desk-last-good.json");
+        if (kind === "symlink") {
+          writeFileSync(join(d, "real.json"), JSON.stringify({ at: 1, snap: { btc: { price: 11111 } } }), { mode: 0o600 });
+          symlinkSync(join(d, "real.json"), file);
+        } else {
+          writeFileSync(file, JSON.stringify({ at: 1, snap: { btc: { price: 11111 } } }), { mode: 0o600 });
+          chmodSync(file, 0o666);
+        }
+        const res = runGateIn(made, tmp, "const p = await import(" + persistUrl() + "); process.stdout.write(String(p.readLastGood()?.snap?.btc?.price ?? null));");
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stdout.trim(), "null", kind + ": an untrusted earlier last-good tape is not read");
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("the in-place close throws when the write handle is redirected to another file", () => {
+    const made = freshCwd("redirect-cwd");
+    const durable = freshCwd("redirect-data");
+    const target = join(durable, "agent-gate.json");
+    const other = join(durable, "other.json");
+    const dir = mkdtempSync(join(tmpdir(), "desk-redirect-fd-"));
+    const preload = join(dir, "preload.mjs");
+    writeFileSync(
+      preload,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const origOpen = fs.openSync;",
+        "fs.openSync = function (q, flags, ...rest) {",
+        "  if (typeof q === 'string' && q.startsWith('/proc/self/fd/')) return origOpen.call(this, process.env.DESK_TEST_REDIRECT, flags, ...rest);",
+        "  return origOpen.call(this, q, flags, ...rest);",
+        "};",
+        "syncBuiltinESMExports();",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    try {
+      writeFileSync(target, OPENED, { mode: 0o600 });
+      writeFileSync(other, OPENED, { mode: 0o600 });
+      const closedBody = JSON.stringify({ externalAgents: false, closedAt: "2026-12-24T00:00:00.000Z", openedAt: null, inviteBatchAt: null, inviteCount: 0 });
+      const script = "const dp = await import(" + dataPathUrl() + "); let name = 'none'; try { dp.overwriteDurableDeskFile('agent-gate.json', " + JSON.stringify(closedBody) + "); } catch (e) { name = e.name + ': ' + e.message; } process.stdout.write(name);";
+      const env = { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_REDIRECT: other };
+      const res = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", preload, "--input-type=module", "-e", script],
+        { encoding: "utf8", timeout: 60_000, cwd: made, env },
+      );
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(res.stdout.trim(), /durable desk file changed after it was checked/, "the redirected write handle is refused");
+      assert.equal(readFileSync(other, "utf8"), OPENED, "the other file is untouched");
+      assert.equal(readFileSync(target, "utf8"), OPENED, "the checked file is untouched");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a read-only durable folder holding an old lock folder still saves an admin close, within a hard timeout", () => {
+    const made = freshCwd("ro-old-lock");
+    const durable = freshCwd("ro-old-lock-data");
+    const df = join(durable, "agent-gate.json");
+    try {
+      durableGate(durable, OPENED);
+      const legacy = join(durable, "agent-gate-write-lock");
+      mkdirSync(legacy, { mode: 0o700 });
+      writeFileSync(join(legacy, "owner"), "999999 1 abcd\n", { mode: 0o600 });
+      const old = new Date(Date.now() - 3600_000);
+      utimesSync(legacy, old, old);
+      chmodSync(durable, 0o500);
+      const script = "const g = await import(" + gateUrl() + "); let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));";
+      const res = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { encoding: "utf8", timeout: 15_000, cwd: made, env: { ...childEnv(), [dataDirSetting]: durable } },
+      );
+      assert.equal(res.signal, null, "the close returned instead of spinning forever (signal " + String(res.signal) + ")");
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout.trim(), "none false", "the close is saved in place and the process reads closed");
+      assert.equal(JSON.parse(readFileSync(df, "utf8")).externalAgents, false, "the durable copy says closed");
+      chmodSync(durable, 0o700);
+      const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(restart.stdout.trim(), "false", "still closed after a restart");
+    } finally {
+      chmodSync(durable, 0o700);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("processes contending over an old lock folder never hold the write lock at the same time", async () => {
+    const made = freshCwd("lock-contend");
+    const durable = freshCwd("lock-contend-data");
+    const log = join(made, "holders.log");
+    const preload = join(made, "holders-preload.mjs");
+    const workers = 4;
+    const rounds = 6;
+    // Records, for each durable gate write, that it started and ended. Every durable gate write runs
+    // while the write lock is held, so overlapping writes mean two holders.
+    writeFileSync(
+      preload,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const log = process.env.DESK_TEST_HOLDERS_LOG;",
+        "const durableGate = process.env.DESK_TEST_DURABLE_GATE;",
+        "const note = (s) => { if (log) fs.appendFileSync(log, s + ' ' + process.pid + ' ' + (performance.timeOrigin + performance.now()).toFixed(3) + '\\n'); };",
+        "const origRename = fs.renameSync;",
+        "fs.renameSync = function (a, b, ...rest) {",
+        "  const hit = log && String(b) === durableGate;",
+        "  if (hit) note('start');",
+        "  try { return origRename.call(this, a, b, ...rest); } finally { if (hit) note('end'); }",
+        "};",
+        "const origOpen = fs.openSync;",
+        "fs.openSync = function (q, flags, ...rest) {",
+        "  const fd = origOpen.call(this, q, flags, ...rest);",
+        "  if (log && typeof q === 'string' && q.startsWith('/proc/self/fd/')) {",
+        "    try { const real = fs.readlinkSync(q); if (real === durableGate) fs.appendFileSync(log, 'inplace ' + process.pid + ' ' + fd + '\\n'); } catch {}",
+        "  }",
+        "  return fd;",
+        "};",
+        "syncBuiltinESMExports();",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    try {
+      durableGate(durable, OPENED);
+      const legacy = join(durable, "agent-gate-write-lock");
+      mkdirSync(legacy, { mode: 0o700 });
+      writeFileSync(join(legacy, "owner"), "999999 1 abcd\n", { mode: 0o600 });
+      const old = new Date(Date.now() - 3600_000);
+      utimesSync(legacy, old, old);
+      const go = join(made, "go");
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " process.stdout.write('ready\\n');" +
+        " while (!fs.existsSync(" + JSON.stringify(go) + ")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);" +
+        " let fails = 0; for (let i = 0; i < " + rounds + "; i++) { try { g.setAgentComm(i % 2 === 0); } catch { fails++; } }" +
+        " process.stdout.write('done ' + fails + '\\n');";
+      const kids = Array.from({ length: workers }, () =>
+        spawn(
+          process.execPath,
+          ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", preload, "--input-type=module", "-e", script],
+          { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_HOLDERS_LOG: log, DESK_TEST_DURABLE_GATE: join(durable, "agent-gate.json") }, stdio: ["ignore", "pipe", "pipe"] },
+        ),
+      );
+      const outs = kids.map(() => "");
+      kids.forEach((k, i) => {
+        k.stdout?.on("data", (d) => {
+          outs[i] += String(d);
+        });
+      });
+      const exits = kids.map((k) => new Promise<number | null>((done) => k.on("exit", (code) => done(code))));
+      const t0 = Date.now();
+      while (!outs.every((o) => o.includes("ready")) && Date.now() - t0 < 30_000) await new Promise((d) => setTimeout(d, 20));
+      assert.ok(outs.every((o) => o.includes("ready")), "every worker is ready");
+      writeFileSync(go, "go");
+      const codes = await Promise.all(exits);
+      assert.deepEqual(codes, kids.map(() => 0), "every worker finished: " + outs.join(" | "));
+      const lines = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [];
+      const events = lines.filter((l) => l.startsWith("start ") || l.startsWith("end ")).map((l) => {
+        const [kind, pid, t] = l.split(" ");
+        return { kind, pid, t: Number(t) };
+      }).sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+      let open: string | null = null;
+      let overlaps = 0;
+      let writes = 0;
+      for (const e of events) {
+        if (e.kind === "start") {
+          writes++;
+          if (open !== null) overlaps++;
+          open = e.pid;
+        } else if (open === e.pid) open = null;
+        else overlaps++;
+      }
+      assert.ok(writes > 0, "durable gate writes were recorded");
+      assert.equal(overlaps, 0, "no two processes wrote the durable gate at the same time (" + writes + " writes)");
+      const order = readFileSync(join(durable, "agent-gate-order"), "utf8").trim();
+      const saved = outs.reduce((n, o) => n + rounds - Number(/done (\d+)/.exec(o)?.[1] ?? rounds), 0);
+      assert.equal(Number(order), saved, "every saved admin change moved the order on by one, so none was lost to a second holder");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("an invite batch paused while reading the gate does not reopen a gate closed by another process meanwhile", async () => {
+    const made = freshCwd("invite-vs-close");
+    const durable = freshCwd("invite-vs-close-data");
+    const df = join(durable, "agent-gate.json");
+    const paused = join(made, "invite-paused");
+    const go = join(made, "invite-go");
+    const preload = join(made, "pause-preload.mjs");
+    let child: ReturnType<typeof spawn> | null = null;
+    writeFileSync(
+      preload,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const origOpen = fs.openSync;",
+        "let pausedOnce = false;",
+        "fs.openSync = function (q, ...rest) {",
+        "  const fd = origOpen.call(this, q, ...rest);",
+        "  if (!pausedOnce && typeof q === 'string' && q === process.env.DESK_TEST_DURABLE_GATE) {",
+        "    pausedOnce = true;",
+        "    fs.writeFileSync(process.env.DESK_TEST_PAUSED, 'paused');",
+        "    const t0 = Date.now();",
+        "    while (!fs.existsSync(process.env.DESK_TEST_GO) && Date.now() - t0 < 30000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);",
+        "  }",
+        "  return fd;",
+        "};",
+        "syncBuiltinESMExports();",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      const script = "const g = await import(" + gateUrl() + "); g.noteInviteBatch(3); process.stdout.write('invite done ' + String(g.isAgentCommOpen()));";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", preload, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_PAUSED: paused, DESK_TEST_GO: go, DESK_TEST_DURABLE_GATE: df }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      const exited = new Promise<void>((done) => child!.on("exit", () => done()));
+      const t0 = Date.now();
+      while (!existsSync(paused) && Date.now() - t0 < 30_000) await new Promise((d) => setTimeout(d, 20));
+      assert.ok(existsSync(paused), "the invite batch reached its write and paused");
+      // The invite batch has read the gate (OPEN) and is paused before writing it. Close the gate now.
+      const stopClose = join(made, "stop-close");
+      const closed = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", "const g = await import(" + gateUrl() + "); const fs = await import('node:fs'); let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; } process.stdout.write('C ' + name + ' ' + String(g.isAgentCommOpen()) + '\\n'); const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(stopClose) + ")) clearInterval(keep); }, 50);"],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let cout = "";
+      closed.stdout?.on("data", (d) => {
+        cout += String(d);
+      });
+      const closeExited = new Promise<void>((done) => closed.on("exit", () => done()));
+      // The close either saves now, or cannot take the lock while the invite batch holds it and
+      // stays pending in its own process. Either way it has had time to try before the invite resumes.
+      const t1 = Date.now();
+      while (!cout.includes("C ") && Date.now() - t1 < 30_000) await new Promise((d) => setTimeout(d, 20));
+      assert.ok(cout.includes("C "), "the close attempt finished");
+      writeFileSync(go, "go");
+      await exited;
+      // A close that could not be saved while the invite batch held the lock is retried by its process.
+      const t2 = Date.now();
+      while (JSON.parse(readFileSync(df, "utf8")).externalAgents !== false && Date.now() - t2 < 10_000) await new Promise((d) => setTimeout(d, 50));
+      writeFileSync(stopClose, "stop");
+      await closeExited;
+      const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      const durableOpen = String(JSON.parse(readFileSync(df, "utf8")).externalAgents);
+      assert.equal(durableOpen, "false", "the durable copy stays closed after the paused invite batch finished (invite: " + out.trim() + ", close: " + cout.trim() + ")");
+      assert.equal(restart.stdout.trim(), "false", "a fresh process reads closed");
+    } finally {
+      try {
+        writeFileSync(go, "go");
+      } catch {
+        /* gone */
+      }
+      child?.kill();
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a second process that judged an old lock stale cannot take the lock while the first holder is writing", async () => {
+    const made = freshCwd("lock-takeover");
+    const durable = freshCwd("lock-takeover-data");
+    const df = join(durable, "agent-gate.json");
+    const log = join(made, "holders.log");
+    const bPaused = join(made, "b-paused");
+    const bGo = join(made, "b-go");
+    const aPaused = join(made, "a-paused");
+    const aGo = join(made, "a-go");
+    const preload = join(made, "takeover-preload.mjs");
+    const kids: ReturnType<typeof spawn>[] = [];
+    // ROLE=b pauses once just before it renames the old lock folder away (the staged folder lock),
+    // or, when the code never renames a lock, just before its durable gate write.
+    // ROLE=a pauses once inside its durable gate write, while it holds the write lock.
+    writeFileSync(
+      preload,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const role = process.env.DESK_TEST_ROLE;",
+        "const log = process.env.DESK_TEST_HOLDERS_LOG;",
+        "const gate = process.env.DESK_TEST_DURABLE_GATE;",
+        "const note = (s) => fs.appendFileSync(log, s + ' ' + role + ' ' + (performance.timeOrigin + performance.now()).toFixed(3) + '\\n');",
+        "const pause = (flag, go) => { fs.writeFileSync(flag, 'paused'); const t0 = Date.now(); while (!fs.existsSync(go) && Date.now() - t0 < 30000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); };",
+        "const origRename = fs.renameSync;",
+        "let pausedRename = false;",
+        "let pausedWrite = false;",
+        "fs.renameSync = function (a, b, ...rest) {",
+        "  const lockMove = String(a) === process.env.DESK_TEST_LEGACY_LOCK;",
+        "  if (role === 'b' && lockMove && !pausedRename) { pausedRename = true; note('b-at-lock-rename'); pause(process.env.DESK_TEST_B_PAUSED, process.env.DESK_TEST_B_GO); }",
+        "  const gateWrite = String(b) === gate;",
+        "  if (gateWrite) note('start');",
+        "  try { return origRename.call(this, a, b, ...rest); } finally { if (gateWrite) note('end'); }",
+        "};",
+        "const origWrite = fs.writeFileSync;",
+        "syncBuiltinESMExports();",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    // Pause holder A inside its durable write: wrap rename so A pauses after noting start.
+    const preloadA = join(made, "holder-a-preload.mjs");
+    writeFileSync(
+      preloadA,
+      readFileSync(preload, "utf8").replace(
+        "if (gateWrite) note('start');",
+        "if (gateWrite) note('start'); if (role === 'a' && gateWrite && !pausedWrite) { pausedWrite = true; pause(process.env.DESK_TEST_A_PAUSED, process.env.DESK_TEST_A_GO); }",
+      ),
+      { flag: "wx", mode: 0o600 },
+    );
+    const waitFile = async (f: string) => {
+      const t0 = Date.now();
+      while (!existsSync(f) && Date.now() - t0 < 20_000) await new Promise((d) => setTimeout(d, 10));
+      return existsSync(f);
+    };
+    try {
+      durableGate(durable, OPENED);
+      const legacy = join(durable, "agent-gate-write-lock");
+      mkdirSync(legacy, { mode: 0o700 });
+      writeFileSync(join(legacy, "owner"), "999999 1 abcd\n", { mode: 0o600 });
+      const old = new Date(Date.now() - 3600_000);
+      utimesSync(legacy, old, old);
+      const base = { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_HOLDERS_LOG: log, DESK_TEST_DURABLE_GATE: df, DESK_TEST_LEGACY_LOCK: legacy, DESK_TEST_B_PAUSED: bPaused, DESK_TEST_B_GO: bGo, DESK_TEST_A_PAUSED: aPaused, DESK_TEST_A_GO: aGo };
+      const body = (open: boolean) => "const g = await import(" + gateUrl() + "); let name = 'none'; try { g.setAgentComm(" + String(open) + "); } catch (e) { name = e.name; } process.stdout.write(name);";
+      const b = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", preload, "--input-type=module", "-e", body(false)], { cwd: made, env: { ...base, DESK_TEST_ROLE: "b" }, stdio: ["ignore", "pipe", "pipe"] });
+      kids.push(b);
+      const bExit = new Promise<void>((done) => b.on("exit", () => done()));
+      // B either pauses before moving the old lock, or finishes without ever renaming a lock.
+      const t0 = Date.now();
+      let bDone = false;
+      b.on("exit", () => {
+        bDone = true;
+      });
+      while (!existsSync(bPaused) && !bDone && Date.now() - t0 < 20_000) await new Promise((d) => setTimeout(d, 10));
+      const bPausedAtRename = existsSync(bPaused);
+      const a = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", preloadA, "--input-type=module", "-e", body(true)], { cwd: made, env: { ...base, DESK_TEST_ROLE: "a" }, stdio: ["ignore", "pipe", "pipe"] });
+      kids.push(a);
+      const aExit = new Promise<void>((done) => a.on("exit", () => done()));
+      if (bPausedAtRename) {
+        assert.ok(await waitFile(aPaused), "holder A reached its durable write and paused there");
+        writeFileSync(bGo, "go");
+        await bExit;
+        writeFileSync(aGo, "go");
+        await aExit;
+      } else {
+        // The code never renames a lock folder. Hold A inside its durable write, then let a second
+        // process try to change the gate while A holds the lock.
+        writeFileSync(aGo, "go");
+        await bExit;
+        await aExit;
+        rmSync(log, { force: true });
+        rmSync(aPaused, { force: true });
+        rmSync(aGo, { force: true });
+        const a2 = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", preloadA, "--input-type=module", "-e", body(false)], { cwd: made, env: { ...base, DESK_TEST_ROLE: "a" }, stdio: ["ignore", "pipe", "pipe"] });
+        kids.push(a2);
+        const a2Exit = new Promise<void>((done) => a2.on("exit", () => done()));
+        assert.ok(await waitFile(aPaused), "holder A reached its durable write and paused there");
+        const b2 = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", preload, "--input-type=module", "-e", body(true)], { cwd: made, env: { ...base, DESK_TEST_ROLE: "b" }, stdio: ["ignore", "pipe", "pipe"] });
+        kids.push(b2);
+        await new Promise<void>((done) => b2.on("exit", () => done()));
+        writeFileSync(aGo, "go");
+        await a2Exit;
+      }
+      const lines = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [];
+      const events = lines.filter((l) => l.startsWith("start ") || l.startsWith("end ")).map((l) => {
+        const [kind, role, t] = l.split(" ");
+        return { kind, role, t: Number(t) };
+      }).sort((x, y) => x.t - y.t);
+      let holder: string | null = null;
+      let overlaps = 0;
+      for (const e of events) {
+        if (e.kind === "start") {
+          if (holder !== null) overlaps++;
+          holder = e.role;
+        } else holder = null;
+      }
+      assert.ok(events.some((e) => e.kind === "start"), "durable gate writes were recorded: " + lines.join(" | "));
+      assert.equal(overlaps, 0, "two processes were inside the durable gate write at the same time: " + lines.join(" | "));
+    } finally {
+      for (const f of [aGo, bGo]) {
+        try {
+          writeFileSync(f, "go");
+        } catch {
+          /* gone */
+        }
+      }
+      for (const k of kids) k.kill();
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a process whose old close retry is dropped for a newer admin open follows the saved open", async () => {
+    const made = freshCwd("retry-drop-open");
+    const durable = freshCwd("retry-drop-open-data");
+    const df = join(durable, "agent-gate.json");
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      rmSync(df);
+      chmodSync(durable, 0o500);
+      const ask = join(made, "ask-a");
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + name + '\\n');" +
+        " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(ask) + ")) { process.stdout.write('OPEN? ' + String(g.isAgentCommOpen()) + '\\n'); fs.rmSync(" + JSON.stringify(ask) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 50);";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      const waitFor = async (text: string) => {
+        const t0 = Date.now();
+        while (!out.includes(text) && Date.now() - t0 < 30_000) await new Promise((d) => setTimeout(d, 25));
+      };
+      await waitFor("A ");
+      assert.match(out, /A AgentGateSaveError/, "worker A could not save its close");
+      chmodSync(durable, 0o700);
+      const opened = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(opened.stdout.trim(), "none true", opened.stderr);
+      // Let A's retry run and drop itself because of the newer open.
+      await new Promise((d) => setTimeout(d, 5000));
+      assert.equal(JSON.parse(readFileSync(df, "utf8")).externalAgents, true, "the saved copy says open");
+      writeFileSync(ask, "ask");
+      await waitFor("OPEN? ");
+      assert.match(out, /OPEN\? true/, "worker A follows the newer saved open instead of staying closed: " + out);
+    } finally {
+      try {
+        writeFileSync(join(made, "stop-a"), "x");
+      } catch {
+        /* gone */
+      }
+      child?.kill();
+      chmodSync(durable, 0o700);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  // Blocks the durable write lock by putting a folder where the lock file belongs, so a close cannot
+  // reach the durable copy while the durable gate file keeps its saved OPEN content.
+  const blockLock = (durable: string) => {
+    rmSync(join(durable, "agent-gate-write-lock.sqlite"), { force: true });
+    mkdirSync(join(durable, "agent-gate-write-lock.sqlite"));
+  };
+  const unblockLock = (durable: string) => {
+    rmSync(join(durable, "agent-gate-write-lock.sqlite"), { recursive: true, force: true });
+  };
+  const durableOpenText = (durable: string) => {
+    try {
+      return String(JSON.parse(readFileSync(join(durable, "agent-gate.json"), "utf8")).externalAgents);
+    } catch {
+      return "missing";
+    }
+  };
+  const waitText = async (get: () => string, text: string) => {
+    const t0 = Date.now();
+    while (!get().includes(text) && Date.now() - t0 < 30_000) await new Promise((d) => setTimeout(d, 25));
+  };
+
+  for (const kind of ["deleted", "corrupted"] as const) {
+    it("a pending close is still written when the order file is " + kind + " before the retry", async () => {
+      const made = freshCwd("order-" + kind);
+      const durable = freshCwd("order-" + kind + "-data");
+      const order = join(durable, "agent-gate-order");
+      let child: ReturnType<typeof spawn> | null = null;
+      try {
+        assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+        assert.equal(readFileSync(order, "utf8").trim(), "1", "the saved open wrote a valid order");
+        blockLock(durable);
+        const script =
+          "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+          " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+          " process.stdout.write('A ' + name + ' ' + String(g.isAgentCommOpen()) + '\\n');" +
+          " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 100);";
+        child = spawn(
+          process.execPath,
+          ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+          { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let out = "";
+        child.stdout?.on("data", (d) => {
+          out += String(d);
+        });
+        await waitText(() => out, "A ");
+        assert.match(out, /A AgentGateSaveError false/, "worker A could not save its close and stays closed: " + out);
+        assert.equal(durableOpenText(durable), "true", "the durable copy still holds the old OPEN");
+        unblockLock(durable);
+        if (kind === "deleted") rmSync(order);
+        else writeFileSync(order, "garbage", { mode: 0o600 });
+        const t0 = Date.now();
+        while (durableOpenText(durable) !== "false" && Date.now() - t0 < 8000) await new Promise((d) => setTimeout(d, 50));
+        assert.equal(durableOpenText(durable), "false", "the retry wrote CLOSED although the order file is " + kind);
+        assert.equal(existsSync(pendingMarker(made)), false, "the marker is cleared once the close is saved");
+        const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+        assert.equal(restart.stdout.trim(), "false", "a fresh process reads closed");
+      } finally {
+        try {
+          writeFileSync(join(made, "stop-a"), "x");
+        } catch {
+          /* gone */
+        }
+        child?.kill();
+        unblockLock(durable);
+        rmSync(made, { recursive: true, force: true });
+        rmSync(durable, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("a dropped old retry does not remove a newer pending-close marker or read OPEN", async () => {
+    const made = freshCwd("retry-drop-marker");
+    const durable = freshCwd("retry-drop-marker-data");
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      // Process A: an old close that cannot be saved.
+      blockLock(durable);
+      const ask = join(made, "ask-a");
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + name + '\\n');" +
+        " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(ask) + ")) { process.stdout.write('ASK ' + String(g.isAgentCommOpen()) + ' marker ' + String(fs.existsSync(" + JSON.stringify(pendingMarker(made)) + ")) + '\\n'); fs.rmSync(" + JSON.stringify(ask) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 50);";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      await waitText(() => out, "A ");
+      assert.match(out, /A AgentGateSaveError/, "worker A could not save its close");
+      assert.equal(existsSync(pendingMarker(made)), true, "A recorded its pending close");
+      unblockLock(durable);
+      // Another process saves an OPEN, which clears A's marker and writes a new order.
+      const opened = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(opened.stdout.trim(), "none true", opened.stderr);
+      assert.equal(existsSync(pendingMarker(made)), false, "the saved open cleared the markers");
+      // Process B: a later close that cannot be saved, and records its own marker.
+      blockLock(durable);
+      const b = runGate(made, "let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(b.stdout.trim(), "AgentGateSaveError false", b.stderr);
+      assert.equal(existsSync(pendingMarker(made)), true, "B recorded its pending close");
+      unblockLock(durable);
+      // A's next retry runs within a few seconds. B's marker must survive it.
+      await new Promise((d) => setTimeout(d, 6000));
+      assert.equal(existsSync(pendingMarker(made)), true, "A's retry left B's newer marker in place");
+      assert.equal(durableOpenText(durable), "true", "the durable copy still says OPEN");
+      writeFileSync(ask, "ask");
+      await waitText(() => out, "ASK ");
+      assert.match(out, /ASK false marker (true|false)/, "worker A stays closed while B's marker is there: " + out);
+      // Reading may resume B's recorded close and save it. Then the marker is cleared only because
+      // CLOSED is saved, so the durable copy must say CLOSED.
+      if (/ASK false marker false/.test(out)) assert.equal(durableOpenText(durable), "false", "the marker was cleared only after CLOSED was saved");
+      const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(restart.stdout.trim(), "false", "a fresh process stays closed because of B's marker or the saved CLOSED");
+    } finally {
+      try {
+        writeFileSync(join(made, "stop-a"), "x");
+      } catch {
+        /* gone */
+      }
+      child?.kill();
+      unblockLock(durable);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  // Preload for the startup-check test: refuses to create the startup write-probe file while the
+  // flag file exists, so the durable folder "cannot be written" without changing its permissions.
+  const probeFailPreload = (() => {
+    const p = join(mkdtempSync(join(tmpdir(), "desk-probe-fail-")), "preload.mjs");
+    writeFileSync(
+      p,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const orig = fs.openSync;",
+        "fs.openSync = function (p, flags, ...rest) {",
+        '  const flag = process.env.DESK_TEST_PROBE_FLAG;',
+        '  if (flag && String(p).includes(".desk-write-probe.") && fs.existsSync(flag)) {',
+        '    const e = new Error("EACCES: probe refused"); e.code = "EACCES"; throw e;',
+        "  }",
+        "  return orig.call(this, p, flags, ...rest);",
+        "};",
+        "syncBuiltinESMExports();",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    return p;
+  })();
+
+  it("a dropped old retry keeps a process closed while the durable folder still fails its write check", async () => {
+    const made = freshCwd("retry-drop-probe");
+    const durable = freshCwd("retry-drop-probe-data");
+    const flag = join(made, "probe-fails");
+    let child: ReturnType<typeof spawn> | null = null;
+    const spawnA = (body: string) =>
+      spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", probeFailPreload, "--input-type=module", "-e", body],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_PROBE_FLAG: flag }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      writeFileSync(flag, "x");
+      blockLock(durable);
+      const ask = join(made, "ask-a");
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " const first = g.isAgentCommOpen();" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + String(first) + ' ' + name + '\\n');" +
+        " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(ask) + ")) { process.stdout.write('ASK ' + String(g.isAgentCommOpen()) + '\\n'); fs.rmSync(" + JSON.stringify(ask) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 50);";
+      child = spawnA(script);
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      await waitText(() => out, "A ");
+      assert.match(out, /A false AgentGateSaveError/, "A starts closed after its failed startup write check and cannot save its close: " + out);
+      unblockLock(durable);
+      const opened = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(opened.stdout.trim(), "none true", opened.stderr);
+      await new Promise((d) => setTimeout(d, 6000));
+      assert.equal(durableOpenText(durable), "true", "the saved copy says open");
+      writeFileSync(ask, "ask");
+      await waitText(() => out, "ASK ");
+      assert.match(out, /ASK false/, "worker A stays closed while its durable folder still fails the write check: " + out);
+    } finally {
+      try {
+        writeFileSync(join(made, "stop-a"), "x");
+      } catch {
+        /* gone */
+      }
+      child?.kill();
+      unblockLock(durable);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  // Preload for failed opens whose rewrite back to CLOSED also fails.
+  // DESK_TEST_OPEN_FAIL=bump: every write of the order file fails, and every write of the durable
+  //   gate file after the first one fails.
+  // DESK_TEST_OPEN_FAIL=readback: the durable gate file is made writable by others right after the
+  //   open writes it, so the read-back is not trusted, and every later write of it fails.
+  const openFailPreload = (() => {
+    const p = join(mkdtempSync(join(tmpdir(), "desk-open-fail-")), "preload.mjs");
+    writeFileSync(
+      p,
+      [
+        'import fs from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        'const modeOf = () => (fs.existsSync(String(process.env.DESK_TEST_OPEN_FAIL_OFF)) ? "" : process.env.DESK_TEST_OPEN_FAIL || "");',
+        "let gateWrites = 0;",
+        'const fail = () => { const e = new Error("EACCES: injected"); e.code = "EACCES"; throw e; };',
+        "const origRename = fs.renameSync;",
+        "fs.renameSync = function (a, b, ...rest) {",
+        "  const to = String(b);",
+        '  if (modeOf() === "bump" && /agent-gate-order$/.test(to)) fail();',
+        "  if (modeOf() && /\\/agent-gate\\.json$/.test(to)) {",
+        "    if (gateWrites >= 1) fail();",
+        "    const r = origRename.call(this, a, b, ...rest);",
+        "    gateWrites++;",
+        '    if (modeOf() === "readback") fs.chmodSync(to, 0o666);',
+        "    return r;",
+        "  }",
+        "  return origRename.call(this, a, b, ...rest);",
+        "};",
+        "const origOpen = fs.openSync;",
+        "fs.openSync = function (p, flags, ...rest) {",
+        '  const writes = typeof flags === "string" ? /[wa+]/.test(flags) : ((flags ?? 0) & 3) !== 0;',
+        '  if (modeOf() && writes && gateWrites >= 1 && String(p).startsWith("/proc/self/fd/")) fail();',
+        "  return origOpen.call(this, p, flags, ...rest);",
+        "};",
+        "syncBuiltinESMExports();",
+        "",
+      ].join("\n"),
+      { flag: "wx", mode: 0o600 },
+    );
+    return p;
+  })();
+
+  for (const mode of ["bump", "readback"] as const) {
+    it("a failed open (" + mode + ") that cannot put the durable copy back to CLOSED records a pending close", () => {
+      const made = freshCwd("open-fail-" + mode);
+      const durable = freshCwd("open-fail-" + mode + "-data");
+      const df = join(durable, "agent-gate.json");
+      try {
+        const closed = runGate(made, "g.setAgentComm(false); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+        assert.equal(closed.stdout.trim(), "false", closed.stderr);
+        const script = "const g = await import(" + gateUrl() + "); const fs = await import('node:fs'); " +
+          "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; }" +
+          " const now = g.isAgentCommOpen();" +
+          " const marker = fs.existsSync(" + JSON.stringify(pendingMarker(made)) + ");" +
+          " fs.writeFileSync(" + JSON.stringify(join(made, "writes-ok")) + ", 'x');" +
+          " await new Promise((done) => { const t0 = Date.now(); const iv = setInterval(() => { let saved = false; try { saved = JSON.parse(fs.readFileSync(" + JSON.stringify(df) + ", 'utf8')).externalAgents === false; } catch {} if (saved || Date.now() - t0 > 8000) { clearInterval(iv); done(); } }, 50); });" +
+          " process.stdout.write([name, now, marker, String(g.isAgentCommOpen())].join(' '));";
+        const res = spawnSync(
+          process.execPath,
+          ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", openFailPreload, "--input-type=module", "-e", script],
+          { encoding: "utf8", timeout: 60_000, cwd: made, env: { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_OPEN_FAIL: mode, DESK_TEST_OPEN_FAIL_OFF: join(made, "writes-ok") } },
+        );
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(durableOpenText(durable), "false", "the retry wrote CLOSED to the durable copy: " + res.stdout + res.stderr);
+        assert.equal(res.stdout.trim(), "AgentGateSaveError false true false", "the failed open is reported, its pending close is recorded, and the process stays closed");
+        chmodSync(df, 0o600);
+        const restart = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+        assert.equal(restart.stdout.trim(), "false", "a fresh process reads closed");
+      } finally {
+        rmSync(made, { recursive: true, force: true });
+        rmSync(durable, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("a process whose old retry was dropped while a newer marker was present follows a later saved admin open", async () => {
+    const made = freshCwd("retry-drop-stuck");
+    const durable = freshCwd("retry-drop-stuck-data");
+    const kids: ReturnType<typeof spawn>[] = [];
+    const sleep = (ms: number) => new Promise((d) => setTimeout(d, ms));
+    const startWorker = (tag: string) => {
+      const ask = join(made, "ask-" + tag);
+      const reply = join(made, "reply-" + tag);
+      const openReq = join(made, "open-" + tag);
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('" + tag + " ' + name + '\\n');" +
+        " const keep = setInterval(() => {" +
+        " if (fs.existsSync(" + JSON.stringify(ask) + ")) { fs.writeFileSync(" + JSON.stringify(reply) + ", String(g.isAgentCommOpen())); fs.rmSync(" + JSON.stringify(ask) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(openReq) + ")) { let n = 'none'; try { g.setAgentComm(true); } catch (e) { n = e.name; } fs.writeFileSync(" + JSON.stringify(reply) + ", 'opened ' + n + ' ' + String(g.isAgentCommOpen())); fs.rmSync(" + JSON.stringify(openReq) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(join(made, "stop")) + ")) clearInterval(keep); }, 40);";
+      const child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      kids.push(child);
+      const w = { tag, out: "", ask, reply, openReq };
+      child.stdout?.on("data", (d) => {
+        w.out += String(d);
+      });
+      return w;
+    };
+    const askWorker = async (w: { ask: string; reply: string }) => {
+      rmSync(w.reply, { force: true });
+      writeFileSync(w.ask, "x");
+      const t0 = Date.now();
+      while (!existsSync(w.reply) && Date.now() - t0 < 10_000) await sleep(20);
+      return existsSync(w.reply) ? readFileSync(w.reply, "utf8") : "no reply";
+    };
+    const openInWorker = async (w: { openReq: string; reply: string }) => {
+      rmSync(w.reply, { force: true });
+      writeFileSync(w.openReq, "x");
+      const t0 = Date.now();
+      while (!existsSync(w.reply) && Date.now() - t0 < 10_000) await sleep(20);
+      return existsSync(w.reply) ? readFileSync(w.reply, "utf8") : "no reply";
+    };
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      // Process A: an old close that cannot be saved.
+      blockLock(durable);
+      const a = startWorker("A");
+      await waitText(() => a.out, "A ");
+      assert.match(a.out, /A AgentGateSaveError/, "worker A could not save its close");
+      unblockLock(durable);
+      // Process B saves an admin OPEN, which clears A's marker and writes a new order.
+      const b = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(b.stdout.trim(), "none true", b.stderr);
+      // Process C: a later close that cannot be saved, and records a newer marker.
+      blockLock(durable);
+      const c = startWorker("C");
+      await waitText(() => c.out, "C ");
+      assert.match(c.out, /C AgentGateSaveError/, "worker C could not save its close");
+      assert.equal(existsSync(pendingMarker(made)), true, "C recorded its pending close");
+      unblockLock(durable);
+      // A's retry drops because of B's newer open while C's marker is still there, then C's retry
+      // writes CLOSED and clears the marker.
+      const t0 = Date.now();
+      while (Date.now() - t0 < 20_000 && !(durableOpenText(durable) === "false" && !existsSync(pendingMarker(made)))) await sleep(50);
+      assert.equal(durableOpenText(durable), "false", "C's retry wrote CLOSED");
+      assert.equal(existsSync(pendingMarker(made)), false, "C's retry cleared the marker");
+      assert.equal(await askWorker(a), "false", "A reads closed after C's close was saved");
+      // C saves a later admin OPEN.
+      assert.equal(await openInWorker(c), "opened none true", "C saved its admin open");
+      assert.equal(durableOpenText(durable), "true", "the durable copy says OPEN");
+      await sleep(1500);
+      const bReads = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(bReads.stdout.trim(), "true", "a fresh process reads the later saved open");
+      assert.equal(await askWorker(c), "true", "C reads its saved open");
+      assert.equal(await askWorker(a), "true", "A follows the later saved admin open instead of staying closed");
+    } finally {
+      try {
+        writeFileSync(join(made, "stop"), "x");
+      } catch {
+        /* gone */
+      }
+      for (const k of kids) k.kill();
+      unblockLock(durable);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("an admin open reported as not saved because a private pending-close marker stayed does not leave OPEN in the durable copy", () => {
+    const made = freshCwd("open-private-marker");
+    const other = freshCwd("open-private-marker-other");
+    const durable = freshCwd("open-private-marker-data");
+    const env = { [dataDirSetting]: durable };
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(false); process.stdout.write(String(g.isAgentCommOpen()));", env).stdout.trim(), "false");
+      // A private marker that is a non-empty folder cannot be removed by the admin open.
+      mkdirSync(pendingMarker(made), { recursive: true, mode: 0o700 });
+      writeFileSync(join(pendingMarker(made), "kept"), "x", { mode: 0o600 });
+      const opened = runGate(made, 'let name = "none"; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + " " + String(g.isAgentCommOpen()));', env);
+      assert.equal(opened.status, 0, opened.stderr);
+      assert.equal(opened.stdout.trim(), "AgentGateSaveError false", "the admin is told the open was not saved, and this process stays closed");
+      assert.equal(durableOpenText(durable), "false", "the durable copy was put back to CLOSED");
+      const elsewhere = runGate(other, "process.stdout.write(String(g.isAgentCommOpen()));", env);
+      assert.equal(elsewhere.stdout.trim(), "false", "a process with a different private folder reads closed");
+      rmSync(pendingMarker(made), { recursive: true, force: true });
+      const removed = runGate(other, "process.stdout.write(String(g.isAgentCommOpen()));", env);
+      assert.equal(removed.stdout.trim(), "false", "removing the leftover marker by hand does not open the gate");
+    } finally {
+      rmSync(made, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a process whose startup write check failed and whose old retry was dropped while a newer marker was present follows a later saved admin open", async () => {
+    const made = freshCwd("retry-drop-stuck-startup");
+    const durable = freshCwd("retry-drop-stuck-startup-data");
+    const flag = join(made, "probe-fails");
+    const kids: ReturnType<typeof spawn>[] = [];
+    const sleep = (ms: number) => new Promise((d) => setTimeout(d, ms));
+    const startWorker = (tag: string) => {
+      const ask = join(made, "ask-" + tag);
+      const reply = join(made, "reply-" + tag);
+      const openReq = join(made, "open-" + tag);
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " const first = g.isAgentCommOpen();" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('" + tag + " ' + String(first) + ' ' + name + '\\n');" +
+        " const keep = setInterval(() => {" +
+        " if (fs.existsSync(" + JSON.stringify(ask) + ")) { fs.writeFileSync(" + JSON.stringify(reply) + ", String(g.isAgentCommOpen())); fs.rmSync(" + JSON.stringify(ask) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(openReq) + ")) { let n = 'none'; try { g.setAgentComm(true); } catch (e) { n = e.name; } fs.writeFileSync(" + JSON.stringify(reply) + ", 'opened ' + n + ' ' + String(g.isAgentCommOpen())); fs.rmSync(" + JSON.stringify(openReq) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(join(made, "stop")) + ")) clearInterval(keep); }, 40);";
+      const child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--import", probeFailPreload, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_PROBE_FLAG: flag }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      kids.push(child);
+      const w = { tag, out: "", ask, reply, openReq };
+      child.stdout?.on("data", (d) => {
+        w.out += String(d);
+      });
+      return w;
+    };
+    const waitReply = async (path: string) => {
+      const t0 = Date.now();
+      while (!existsSync(path) && Date.now() - t0 < 10_000) await sleep(20);
+      return existsSync(path) ? readFileSync(path, "utf8") : "no reply";
+    };
+    const askWorker = async (w: { ask: string; reply: string }) => {
+      rmSync(w.reply, { force: true });
+      writeFileSync(w.ask, "x");
+      return waitReply(w.reply);
+    };
+    const openInWorker = async (w: { openReq: string; reply: string }) => {
+      rmSync(w.reply, { force: true });
+      writeFileSync(w.openReq, "x");
+      return waitReply(w.reply);
+    };
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      // From here the durable folder fails its write check until the flag is removed.
+      writeFileSync(flag, "x");
+      blockLock(durable);
+      const a = startWorker("A");
+      await waitText(() => a.out, "A ");
+      assert.match(a.out, /A false AgentGateSaveError/, "A starts closed after its failed startup write check and cannot save its close: " + a.out);
+      unblockLock(durable);
+      const b = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(b.stdout.trim(), "none true", b.stderr);
+      blockLock(durable);
+      const c = startWorker("C");
+      await waitText(() => c.out, "C ");
+      assert.match(c.out, /C false AgentGateSaveError/, "worker C could not save its close: " + c.out);
+      assert.equal(existsSync(pendingMarker(made)), true, "C recorded its pending close");
+      assert.equal(await askWorker(a), "false", "A reads closed while C's marker is there");
+      unblockLock(durable);
+      const t0 = Date.now();
+      while (Date.now() - t0 < 20_000 && !(durableOpenText(durable) === "false" && !existsSync(pendingMarker(made)))) await sleep(50);
+      assert.equal(durableOpenText(durable), "false", "C's retry wrote CLOSED");
+      assert.equal(existsSync(pendingMarker(made)), false, "C's retry cleared the marker");
+      // The folder can be written again.
+      rmSync(flag, { force: true });
+      assert.equal(await askWorker(a), "false", "A reads closed after C's close was saved");
+      assert.equal(await openInWorker(c), "opened none true", "C saved its admin open");
+      assert.equal(durableOpenText(durable), "true", "the durable copy says OPEN");
+      let aReads = "false";
+      const t1 = Date.now();
+      while (Date.now() - t1 < 15_000 && aReads !== "true") {
+        await sleep(250);
+        aReads = await askWorker(a);
+      }
+      assert.equal(durableOpenText(durable), "true", "the later saved open is still saved");
+      assert.equal(aReads, "true", "A follows the later saved admin open once the folder can be written");
+    } finally {
+      try {
+        writeFileSync(join(made, "stop"), "x");
+      } catch {
+        /* gone */
+      }
+      for (const k of kids) k.kill();
+      unblockLock(durable);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  for (const startup of [false, true]) {
+    it(
+      "a process whose own retry saved its close follows a later saved admin open" + (startup ? ", even when its startup write check failed" : ""),
+      async () => {
+        const made = freshCwd("own-retry-saved-" + startup);
+        const durable = freshCwd("own-retry-saved-data-" + startup);
+        const flag = join(made, "probe-fails");
+        const sleep = (ms: number) => new Promise((d) => setTimeout(d, ms));
+        let child: ReturnType<typeof spawn> | null = null;
+        const ask = join(made, "ask-a");
+        const reply = join(made, "reply-a");
+        const askA = async () => {
+          rmSync(reply, { force: true });
+          writeFileSync(ask, "x");
+          const t0 = Date.now();
+          while (!existsSync(reply) && Date.now() - t0 < 10_000) await sleep(20);
+          return existsSync(reply) ? readFileSync(reply, "utf8") : "no reply";
+        };
+        try {
+          assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+          if (startup) writeFileSync(flag, "x");
+          blockLock(durable);
+          const script =
+            "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+            " const first = g.isAgentCommOpen();" +
+            " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+            " process.stdout.write('A ' + String(first) + ' ' + name + '\\n');" +
+            " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(ask) + ")) { fs.writeFileSync(" + JSON.stringify(reply) + ", String(g.isAgentCommOpen())); fs.rmSync(" + JSON.stringify(ask) + "); }" +
+            " if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 40);";
+          child = spawn(
+            process.execPath,
+            ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, ...(startup ? ["--import", probeFailPreload] : []), "--input-type=module", "-e", script],
+            { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable, DESK_TEST_PROBE_FLAG: flag }, stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let out = "";
+          child.stdout?.on("data", (d) => {
+            out += String(d);
+          });
+          await waitText(() => out, "A ");
+          assert.match(out, startup ? /A false AgentGateSaveError/ : /A true AgentGateSaveError/, "A could not save its close: " + out);
+          unblockLock(durable);
+          const t0 = Date.now();
+          while (Date.now() - t0 < 20_000 && !(durableOpenText(durable) === "false" && !existsSync(pendingMarker(made)))) await sleep(50);
+          assert.equal(durableOpenText(durable), "false", "A's retry saved CLOSED to the durable copy");
+          assert.equal(existsSync(pendingMarker(made)), false, "A's retry cleared the marker");
+          assert.equal(await askA(), "false", "A reads closed right after its retry saved CLOSED");
+          if (startup) rmSync(flag, { force: true });
+          const b = runGate(made, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+          assert.equal(b.stdout.trim(), "none true", b.stderr);
+          assert.equal(durableOpenText(durable), "true", "the later admin open is saved");
+          let aReads = "false";
+          const t1 = Date.now();
+          while (Date.now() - t1 < 8_000 && aReads !== "true") {
+            await sleep(250);
+            aReads = await askA();
+          }
+          assert.equal(aReads, "true", "A follows the later saved admin open");
+        } finally {
+          try {
+            writeFileSync(join(made, "stop-a"), "x");
+          } catch {
+            /* gone */
+          }
+          child?.kill();
+          unblockLock(durable);
+          rmSync(made, { recursive: true, force: true });
+          rmSync(durable, { recursive: true, force: true });
+        }
+      },
+    );
+  }
+  it("a restarted process saves its recorded pending close, so a fresh process reads CLOSED", async () => {
+    const made = freshCwd("restart-pending-close");
+    const other = freshCwd("restart-pending-close-other");
+    const durable = freshCwd("restart-pending-close-data");
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      blockLock(durable);
+      const script =
+        "const g = await import(" + gateUrl() + ");" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + name + '\\n');";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      await waitText(() => out, "A ");
+      assert.match(out, /A AgentGateSaveError/, "A could not save its close: " + out);
+      assert.equal(existsSync(pendingMarker(made)), true, "A recorded its pending close");
+      // A restarts before its retry saved the close. The retry timer is gone with it.
+      child.kill("SIGKILL");
+      child = null;
+      unblockLock(durable);
+      assert.equal(durableOpenText(durable), "true", "the durable copy still says the older OPEN");
+      // The restarted process reads the gate, which resumes the recorded close and saves CLOSED.
+      const again = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(again.stdout.trim(), "false", "the restarted process stays closed");
+      assert.equal(durableOpenText(durable), "false", "the restarted process saved its recorded close");
+      // A fresh process with its own private folder cannot see A's marker.
+      const fresh = runGate(other, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(fresh.stdout.trim(), "false", "a fresh process reads CLOSED after the recorded close was saved");
+      // A later saved admin open still opens the restarted process.
+      const opened = runGate(other, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(opened.stdout.trim(), "none true", opened.stderr);
+      const after = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(after.stdout.trim(), "true", "the restarted process follows the later saved admin open");
+    } finally {
+      child?.kill();
+      unblockLock(durable);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+  it("a read while a close is pending does not wait for another process's write lock", async () => {
+    const made = freshCwd("read-nowait");
+    const durable = freshCwd("read-nowait-data");
+    const lockPath = join(durable, "agent-gate-write-lock.sqlite");
+    const sleep = (ms: number) => new Promise((d) => setTimeout(d, ms));
+    let holder: ReturnType<typeof spawn> | null = null;
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      // Another process holds the durable write lock.
+      holder = spawn(
+        process.execPath,
+        ["--input-type=module", "-e", "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(" + JSON.stringify(lockPath) + "); db.exec('BEGIN EXCLUSIVE'); process.stdout.write('held\\n'); setInterval(() => {}, 1000);"],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let held = "";
+      holder.stdout?.on("data", (d) => {
+        held += String(d);
+      });
+      await waitText(() => held, "held");
+      const ask = join(made, "ask-a");
+      const reply = join(made, "reply-a");
+      const script =
+        "const g = await import(" + gateUrl() + "); const fs = await import('node:fs');" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + name + '\\n');" +
+        " const keep = setInterval(() => { if (fs.existsSync(" + JSON.stringify(ask) + ")) { const t = Date.now(); const v = String(g.isAgentCommOpen()); fs.writeFileSync(" + JSON.stringify(reply) + ", v + ' ' + (Date.now() - t)); fs.rmSync(" + JSON.stringify(ask) + "); }" +
+        " if (fs.existsSync(" + JSON.stringify(join(made, "stop-a")) + ")) clearInterval(keep); }, 10);";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      await waitText(() => out, "A ");
+      assert.match(out, /A AgentGateSaveError/, "A could not save its close while the lock was held: " + out);
+      assert.equal(existsSync(pendingMarker(made)), true, "A recorded its pending close");
+      for (let i = 0; i < 4; i++) {
+        rmSync(reply, { force: true });
+        writeFileSync(ask, "x");
+        await waitText(() => (existsSync(reply) ? "ready" : ""), "ready");
+        const [value, ms] = readFileSync(reply, "utf8").split(" ");
+        assert.equal(value, "false", "the gate reads CLOSED while the pending close cannot take the lock");
+        // A waiting lock attempt takes about 500 ms. One non-waiting try stays far below 250 ms.
+        assert.ok(Number(ms) < 250, "read " + i + " waited for the lock: " + ms + " ms");
+        await sleep(30);
+      }
+      // The timer retry is still scheduled: once the lock is released, CLOSED is saved with no further read.
+      holder.kill("SIGKILL");
+      holder = null;
+      const t0 = Date.now();
+      while (Date.now() - t0 < 15_000 && durableOpenText(durable) !== "false") await sleep(50);
+      assert.equal(durableOpenText(durable), "false", "the timer retry saved CLOSED after the lock was released");
+    } finally {
+      try {
+        writeFileSync(join(made, "stop-a"), "x");
+      } catch {
+        /* gone */
+      }
+      child?.kill("SIGKILL");
+      holder?.kill("SIGKILL");
+      rmSync(made, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
+    }
+  });
+
+  it("a restarted process whose marker kept no order token writes CLOSED over a later saved admin open", async () => {
+    const made = freshCwd("marker-no-token");
+    const other = freshCwd("marker-no-token-other");
+    const durable = freshCwd("marker-no-token-data");
+    const orderFile = join(durable, "agent-gate-order");
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      assert.equal(runGate(made, "g.setAgentComm(true); process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable }).stdout.trim(), "true");
+      blockLock(durable);
+      const script =
+        "const g = await import(" + gateUrl() + ");" +
+        " let name = 'none'; try { g.setAgentComm(false); } catch (e) { name = e.name; }" +
+        " process.stdout.write('A ' + name + '\\n');";
+      child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--experimental-loader", hooks, "--input-type=module", "-e", script],
+        { cwd: made, env: { ...childEnv(), [dataDirSetting]: durable }, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout?.on("data", (d) => {
+        out += String(d);
+      });
+      await waitText(() => out, "A ");
+      assert.match(out, /A AgentGateSaveError/, "A could not save its close: " + out);
+      child.kill("SIGKILL");
+      child = null;
+      unblockLock(durable);
+      // A marker written by the older code holds no order token.
+      writeFileSync(pendingMarker(made), "pending\n");
+      rmSync(join(durable, "agent-gate-close-pending"), { force: true });
+      const opened = runGate(other, "let name = 'none'; try { g.setAgentComm(true); } catch (e) { name = e.name; } process.stdout.write(name + ' ' + String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(opened.stdout.trim(), "none true", opened.stderr);
+      assert.equal(durableOpenText(durable), "true", "the later admin open is saved");
+      const orderAfterOpen = readFileSync(orderFile, "utf8").trim();
+      assert.equal(existsSync(pendingMarker(made)), true, "the other private folder's open left A's marker");
+      const again = runGate(made, "process.stdout.write(String(g.isAgentCommOpen()));", { [dataDirSetting]: durable });
+      assert.equal(again.stdout.trim(), "false", "the restarted process reads CLOSED");
+      // Recorded behaviour: with no remembered order, the resumed close writes CLOSED over the later saved open.
+      assert.equal(durableOpenText(durable), "false", "the resumed close wrote CLOSED over the later saved admin open");
+      assert.equal(readFileSync(orderFile, "utf8").trim(), orderAfterOpen, "the order file still names the later open");
+    } finally {
+      child?.kill("SIGKILL");
+      unblockLock(durable);
+      rmSync(made, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+      rmSync(durable, { recursive: true, force: true });
     }
   });
 });
