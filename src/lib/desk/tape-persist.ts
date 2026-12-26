@@ -14,7 +14,7 @@
  */
 import { existsSync, lstatSync, unlinkSync } from "node:fs";
 import type { DeskSnapshot } from "./types";
-import { deskFileReadable, deskStorePaths, readDeskFile, writeDeskFile } from "./data-path.ts";
+import { deskFileReadable, deskStorePaths, readDeskFile, readEarlierDeskState, writeDeskFile } from "./data-path.ts";
 
 const LAST_PATHS = deskStorePaths("desk-last-good.json");
 const FREEZE_PATHS = deskStorePaths("desk-tape-freeze");
@@ -64,6 +64,27 @@ function readPauseDisk(): PullPauseState | null {
     } catch {
       /* missing */
     }
+  }
+  for (const text of readEarlierDeskState("desk-pull-pause.json")) {
+    try {
+      const raw = JSON.parse(text) as PullPauseState;
+      if (typeof raw?.paused === "boolean") {
+        const migrated: PullPauseState = {
+          paused: raw.paused,
+          pausedAt: raw.pausedAt ?? null,
+          resumedAt: raw.resumedAt ?? null,
+        };
+        writePauseDisk(migrated);
+        return migrated;
+      }
+    } catch {
+      /* corrupt earlier copy */
+    }
+  }
+  if (readEarlierDeskState("desk-tape-freeze").length > 0) {
+    const migrated: PullPauseState = { paused: true, pausedAt: null, resumedAt: null };
+    writePauseDisk(migrated);
+    return migrated;
   }
   return null;
 }
@@ -119,6 +140,28 @@ export function readLastGood(): LastGood | null {
       }
     } catch {
       /* corrupt or missing */
+    }
+  }
+  // Nothing usable in the current folders: carry the last-good tape over from the earlier temp-dir
+  // state folders, newest first, through the same trusted reader the pause flag uses. A copy in the
+  // current folder always wins, because it is read above first.
+  for (const text of readEarlierDeskState("desk-last-good.json")) {
+    try {
+      const raw = JSON.parse(text) as LastGood;
+      if (raw?.snap?.btc) {
+        mem = raw;
+        const body = JSON.stringify(raw);
+        for (const p of LAST_PATHS) {
+          try {
+            writeDeskFile(p, body);
+          } catch {
+            /* the earlier copy still decides until a save works */
+          }
+        }
+        return raw;
+      }
+    } catch {
+      /* corrupt earlier copy */
     }
   }
   return null;

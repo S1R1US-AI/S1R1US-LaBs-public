@@ -81,6 +81,12 @@ export function AdminControls() {
       const res = await setAgentGate({ data: { token, open } });
       if (!res.ok || !res.gate) {
         setGateErr(res.error ?? "Could not change external AI gate");
+        // Show the gate as it is now (a close that was not saved still shows closed).
+        if (res.gate) {
+          setAgentGateState(res.gate);
+          if (res.waitlist) setWaitlist(res.waitlist);
+          if (res.bars) setBars(res.bars);
+        }
         return;
       }
       setAgentGateState(res.gate);

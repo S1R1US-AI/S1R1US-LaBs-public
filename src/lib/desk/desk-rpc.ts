@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { optionalXSession } from "./x-session";
 import { loadDeskErrorsForAdmin } from "./desk-errors.server";
-import type { LockId } from "./lock-status";
+import type { LockId, LockStatusPublic } from "./lock-status";
 
 export const fetchDesk = createServerFn({ method: "GET" })
   .validator((input: { force?: boolean; token?: string } | undefined) => input ?? {})
@@ -150,7 +150,20 @@ export const setAgentGate = createServerFn({ method: "POST" })
     const { setAgentComm, peekAgentGate, agentGatePublic } = await import("./agent-gate");
     const { waitlistAdmin } = await import("./agent-waitlist");
     const { listAgentBars } = await import("./agent-bar");
-    setAgentComm(data.open);
+    try {
+      setAgentComm(data.open);
+    } catch (err) {
+      if ((err as Error)?.name !== "AgentGateSaveError") throw err;
+      // The change did not reach every saved copy. Report it as not saved, with the gate as it is now
+      // (a close stays closed).
+      return {
+        ok: false as const,
+        error: "The gate change was not saved to every copy",
+        gate: { ...peekAgentGate(), public: agentGatePublic() },
+        waitlist: waitlistAdmin(),
+        bars: listAgentBars(),
+      };
+    }
     return {
       ok: true as const,
       error: null as string | null,
@@ -382,7 +395,12 @@ export const setLockStatus = createServerFn({ method: "POST" })
       return { ok: false as const, error: "Admin session required", lock: null as null };
     }
     const by = system ? ("system" as const) : ("app-admin" as const);
-    const { applyMaster, setOneLock, setLockInclude, setIncludeAll, setDeskMode, lockStatusPublic } = await import("./lock-status.server");
+    const { applyMaster, setOneLock, setLockInclude, setIncludeAll, setDeskMode, lockStatusPublic, AGENT_CLOSE_UNSAVED } =
+      await import("./lock-status.server");
+    const lockReply = (lock: LockStatusPublic & { agentCloseUnsaved?: true }, by: "system" | "app-admin") =>
+      lock.agentCloseUnsaved
+        ? { ok: false as const, error: AGENT_CLOSE_UNSAVED as string | null, lock, role: by }
+        : { ok: true as const, error: null as string | null, lock, role: by };
     if (data.op === "mode") {
       return { ok: true as const, error: null as string | null, lock: setDeskMode(data.mode === "LIVE" ? "LIVE" : "SIM", by), role: by };
     }
@@ -393,10 +411,10 @@ export const setLockStatus = createServerFn({ method: "POST" })
       return { ok: true as const, error: null as string | null, lock: setLockInclude(data.id, Boolean(data.include), by), role: by };
     }
     if (data.op === "one" && data.id) {
-      return { ok: true as const, error: null as string | null, lock: setOneLock(data.id, Boolean(data.locked), by), role: by };
+      return lockReply(setOneLock(data.id, Boolean(data.locked), by), by);
     }
     if (data.op === "master") {
-      return { ok: true as const, error: null as string | null, lock: applyMaster(Boolean(data.locked), by), role: by };
+      return lockReply(applyMaster(Boolean(data.locked), by), by);
     }
     return { ok: true as const, error: null as string | null, lock: lockStatusPublic(), role: by };
   });

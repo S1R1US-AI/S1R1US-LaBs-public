@@ -1,7 +1,7 @@
 /** Permanent bar for W1S3 0WL$ that harm the mandate. Server-only. */
 
 import { banKey, canBan } from "./ip-key";
-import { deskStorePaths, readDeskFile, writeDeskFile } from "./data-path.ts";
+import { deskStorePaths, readDeskFile, readEarlierDeskState, writeDeskFile } from "./data-path.ts";
 
 export type AgentBarRow = {
   id: string;
@@ -29,6 +29,21 @@ function load(): Store {
       }
     } catch {
       /* missing */
+    }
+  }
+  for (const text of readEarlierDeskState("agent-bars.json")) {
+    try {
+      const raw = JSON.parse(text) as Store;
+      if (Array.isArray(raw?.rows)) {
+        const migrated: Store = {
+          rows: raw.rows.slice(0, MAX),
+          strikes: raw.strikes && typeof raw.strikes === "object" ? raw.strikes : {},
+        };
+        save(migrated);
+        return migrated;
+      }
+    } catch {
+      /* corrupt earlier copy */
     }
   }
   return { rows: [], strikes: {} };

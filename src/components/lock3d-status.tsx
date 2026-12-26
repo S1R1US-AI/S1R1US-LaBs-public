@@ -395,6 +395,8 @@ export function Lock3dStatusPanel({ className }: { className?: string }) {
       const res = await setLockStatus({ data: { token, ...input } });
       if (!res.ok || !res.lock) {
         setErr(res.error ?? "Admin session required");
+        // Show the lock as it is now, for example when a lock closed agents but the close was not saved.
+        if (res.lock) setLock(res.lock);
         return;
       }
       setLock(res.lock);
@@ -447,6 +449,8 @@ export function Lock3dRail({
       const res = await setLockStatus({ data: { token, ...input } });
       if (!res.ok || !res.lock) {
         setErr(res.error ?? "Admin session required");
+        // Show the lock as it is now, for example when a lock closed agents but the close was not saved.
+        if (res.lock) setLock(res.lock);
         return;
       }
       setLock(res.lock);

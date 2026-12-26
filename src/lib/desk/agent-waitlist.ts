@@ -1,6 +1,6 @@
 /** Interest list for auto-trade go-live + maintenance invites. Server-only. No webhooks. */
 
-import { deskStorePaths, readDeskFile, writeDeskFile } from "./data-path.ts";
+import { deskStorePaths, readDeskFile, readEarlierDeskState, writeDeskFile } from "./data-path.ts";
 import { unsafeMarkup } from "./text-guard";
 import { inspectAgentInput } from "./agent-security";
 import { agentBlockedPayload } from "./agent-notice";
@@ -96,6 +96,30 @@ function load(): Store {
       }
     } catch {
       /* missing */
+    }
+  }
+  for (const text of readEarlierDeskState("agent-waitlist.json")) {
+    try {
+      const raw = JSON.parse(text) as Store;
+      if (Array.isArray(raw?.rows)) {
+        const migrated = ensureTestWaitlist({
+          rows: raw.rows.slice(0, MAX).map((r) => ({
+            name: r.name,
+            kind: r.kind,
+            handle: r.handle ?? null,
+            at: r.at,
+            invitedAt: r.invitedAt ?? null,
+            inviteId: r.inviteId ?? null,
+            mandate: Boolean(r.mandate ?? true),
+            ossSupport: Boolean(r.ossSupport),
+            goLiveNotice: true,
+          })),
+        });
+        save(migrated);
+        return migrated;
+      }
+    } catch {
+      /* corrupt earlier copy */
     }
   }
   return ensureTestWaitlist({ rows: [] });

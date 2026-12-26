@@ -137,9 +137,25 @@ export function lockStatusPublic() {
   return lockStatusView(peekLockStore(), t.tape, t.note);
 }
 
-function applySideEffects(prev: LockStore, next: LockStore, by: LockPlane) {
+/** Returned to the admin when a lock closed the agent gate but the close was not saved to every copy. */
+export const AGENT_CLOSE_UNSAVED = "The agent close was not saved to every copy";
+
+export type LockChangeResult = ReturnType<typeof lockStatusPublic> & { agentCloseUnsaved?: true };
+
+/** Runs the side effects. Returns true when an agent close was not saved to every copy. */
+function applySideEffects(prev: LockStore, next: LockStore, by: LockPlane): boolean {
+  let unsavedClose = false;
   if (prev.locked.agents !== next.locked.agents) {
-    setAgentComm(!next.locked.agents);
+    try {
+      setAgentComm(!next.locked.agents);
+    } catch (err) {
+      if ((err as Error)?.name !== "AgentGateSaveError") throw err;
+      // A close stays closed in this process even when it was not saved to every copy. The lock
+      // stays on and the caller reports that the close was not saved. Any other failed change is
+      // reported to the caller by throwing.
+      if (!next.locked.agents) throw err;
+      unsavedClose = true;
+    }
   }
   if (prev.locked.hive !== next.locked.hive) {
     setHiveStatus(next.locked.hive ? "PAUSED" : "LIVE", by);
@@ -147,6 +163,12 @@ function applySideEffects(prev: LockStore, next: LockStore, by: LockPlane) {
   if (prev.locked.gmAuto !== next.locked.gmAuto) {
     writeGmLive(!next.locked.gmAuto);
   }
+  return unsavedClose;
+}
+
+function lockResult(unsavedClose: boolean): LockChangeResult {
+  const view = lockStatusPublic();
+  return unsavedClose ? { ...view, agentCloseUnsaved: true } : view;
 }
 
 function stampLock(id: string, locked: boolean) {
@@ -196,10 +218,10 @@ export function setOneLock(id: LockId, locked: boolean, by: LockPlane) {
     at: new Date().toISOString(),
     by,
   };
-  applySideEffects(cur, next, by);
+  const unsavedClose = applySideEffects(cur, next, by);
   save(next);
   stampLock(id, locked);
-  return lockStatusPublic();
+  return lockResult(unsavedClose);
 }
 
 export function applyMaster(locked: boolean, by: LockPlane) {
@@ -210,7 +232,7 @@ export function applyMaster(locked: boolean, by: LockPlane) {
     if (cur.include[id]) flags[id] = Boolean(locked);
   }
   const next: LockStore = { ...cur, locked: flags, at: new Date().toISOString(), by };
-  applySideEffects(cur, next, by);
+  const unsavedClose = applySideEffects(cur, next, by);
   save(next);
   stampGoLiveNotice(
     locked ? "LIVE_OFF" : "LIVE_ON",
@@ -219,7 +241,7 @@ export function applyMaster(locked: boolean, by: LockPlane) {
       ? "Admin locked selected LoCK3D STATUS rails. External agents, G M0D3, 7-B0T AUTO, and/or H1V3 SW@RM follow the include set. This host never places Coinbase orders."
       : "Admin unlocked selected LoCK3D STATUS rails. Live-intent only — execute on YOUR Coinbase. This host never places Coinbase orders.",
   );
-  return lockStatusPublic();
+  return lockResult(unsavedClose);
 }
 
 export function setIncludeAll(on: boolean, by: LockPlane) {
