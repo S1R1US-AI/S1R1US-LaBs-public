@@ -1,6 +1,7 @@
 import { useMemo, type CSSProperties } from "react";
 import { Area, Bar, CartesianGrid, Cell, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Panel } from "@/components/shell";
+import { debtTile } from "@/lib/desk/free-sources";
 import type { DeskSnapshot, RateSeries } from "@/lib/desk/types";
 import { cn } from "@/lib/utils";
 
@@ -97,6 +98,7 @@ const LINE: {
 
 export function MacroTape({ snap }: { snap: DeskSnapshot | null }) {
   const macro = snap?.macro;
+  const debt = debtTile(snap?.freeData);
   const curve = useMemo(() => {
     if (!macro) return [];
     const map = new Map<string, Record<string, number | string>>();
@@ -282,6 +284,11 @@ export function MacroTape({ snap }: { snap: DeskSnapshot | null }) {
         <p className="mt-2 text-xs text-muted">
           Daily constant-maturity yields. T-bill 3m yellow · 2y purple · 10y red · 30y blue.
         </p>
+        {debt ? (
+          <div className="mt-3">
+            <Metric label={debt.label} value={debt.value} hint={debt.hint} tone={debt.tone} />
+          </div>
+        ) : null}
       </Panel>
 
       <div className="grid gap-4">

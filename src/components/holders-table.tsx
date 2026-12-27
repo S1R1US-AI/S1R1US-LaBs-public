@@ -4,6 +4,7 @@ import { Panel } from "@/components/shell";
 import { money } from "@/components/helios-card";
 import { TROY_OZ_PER_TONNE } from "@/lib/desk/gold-sovereign";
 import type { DeskSnapshot, MetalHolding } from "@/lib/desk/types";
+import { strategyLedgerBackupNote } from "@/lib/desk/free-sources";
 import { cn, BTC_TONE, USD_TONE } from "@/lib/utils";
 
 function btcFmt(n: number) {
@@ -100,6 +101,7 @@ export function BtcHoldersTable({ snap }: { snap: DeskSnapshot | null }) {
         <p className="mt-3 text-xs text-muted">
           Bitbo tracked entities. “How it is held” is the vehicle (ETF, treasury,
           government, wrap) — not a wallet-level audit. Exchange customer coins are custody, not treasury.
+          {strategyLedgerBackupNote(rows, snap?.freeData?.strategyLedger)}
         </p>
       </Panel>
 

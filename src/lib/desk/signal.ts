@@ -2,6 +2,7 @@ import { clipForNav } from "./indicators";
 import { BOT_ROSTER } from "./policy";
 import { MAG7_TICKERS, MINER_TICKERS } from "./proxy-book";
 import { predAnalyst } from "./prediction-markets";
+import { usableEtfFlow } from "./free-sources";
 import type { BotBrief, BotId, DeskSnapshot, HeliosCall, Quote, Stance } from "./types";
 
 function roster(id: Exclude<BotId, "helios">) {
@@ -87,7 +88,7 @@ export function runBots(snap: DeskSnapshot): BotBrief[] {
     buys.length >= 1 ? "ACCUMULATE" : dilutes.length >= 1 ? "WAIT" : "HOLD",
   );
 
-  const etfFlow = snap.capital.etfFlow;
+  const etfFlow = usableEtfFlow(snap.capital);
   const datBtc = snap.capital.dats.reduce((s, d) => s + (d.btc ?? 0), 0);
   const flowOut = etfFlow != null && etfFlow < -50_000_000;
   const flowFomo = etfFlow != null && etfFlow > 400_000_000;
@@ -251,7 +252,7 @@ export function heliosCall(snap: DeskSnapshot, briefs: BotBrief[], navUsd: numbe
   const coord = briefs.find((b) => b.id === "coordinator");
   const rot = briefs.find((b) => b.id === "rotation");
   const twoSource = coord?.stance === "ACCUMULATE" || coord?.stance === "BUY";
-  const etfFlow = snap.capital.etfFlow;
+  const etfFlow = usableEtfFlow(snap.capital);
   const ibit = q(snap.quotes, "IBIT");
   const gld = q(snap.quotes, "GLD");
   const cheapVsGold = ibit != null && gld != null && (ibit.changePct ?? 0) - (gld.changePct ?? 0) < -1.2;
